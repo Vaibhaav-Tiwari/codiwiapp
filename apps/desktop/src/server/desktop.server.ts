@@ -5367,19 +5367,8 @@ export class DesktopServer {
     }
 
     // INITIALIZATION & STATUS LOADING
-    function loadInitialStatus(afterSignIn) {
-      if (!afterSignIn && typeof __initialJoinToken !== 'undefined' && __initialJoinToken) {
-        showScreen('screenJoinInvitation');
-        var invInit = (typeof __initialInvite !== 'undefined' && __initialInvite) ? __initialInvite : {};
-        inviteLinkRepoHint = invInit.repo || '';
-        inviteLinkWsHint = invInit.ws || '';
-        inviteLinkRelayHint = invInit.relay || '';
-        inviteLinkWorkspaceKey = readInviteFields(window.location.hash.slice(1)).key || '';
-        inviteLinkCreatorHint = invInit.creator || '';
-        inviteLinkFolderHint = invInit.folder || '';
-        loadInviteDetails(__initialJoinToken, invInit.repo || '', invInit.name || '', invInit.ws || '', invInit.relay || '', invInit.creator || '');
-        return;
-      }
+    function loadInitialStatus() {
+      if (__initialJoinToken) showScreen('screenJoinInvitation');
 
       var accountVersion = accountViewVersion;
       fetch('/api/status?light=1')
@@ -5388,9 +5377,11 @@ export class DesktopServer {
           if (accountVersion !== accountViewVersion) return;
           showDesktopUpdate(data.update);
           if (data.user) showSignedInAccount(data);
+          else if (__initialJoinToken) showInitialInvite();
           else clearAccountView();
         })
         .catch(function() {
+          if (accountVersion !== accountViewVersion) return;
           showScreen('screenAuth');
           showAuthError('Could not read your Codiwi session. Try signing in again.');
         });
@@ -5414,7 +5405,23 @@ export class DesktopServer {
       if (data.activities && data.activities.length) renderActivityFeed(data.activities);
       loadUserRepos();
       if (data.pendingDeepLink) handlePendingDeepLink(data.pendingDeepLink);
+      else if (__initialJoinToken) {
+        showInitialInvite();
+        __initialJoinToken = '';
+      }
       else goToProjectsHome();
+    }
+
+    function showInitialInvite() {
+      var invite = __initialInvite || {};
+      showScreen('screenJoinInvitation');
+      inviteLinkRepoHint = invite.repo || '';
+      inviteLinkWsHint = invite.ws || '';
+      inviteLinkRelayHint = invite.relay || '';
+      inviteLinkWorkspaceKey = readInviteFields(window.location.hash.slice(1)).key || '';
+      inviteLinkCreatorHint = invite.creator || '';
+      inviteLinkFolderHint = invite.folder || '';
+      loadInviteDetails(__initialJoinToken, inviteLinkRepoHint, invite.name || '', inviteLinkWsHint, inviteLinkRelayHint, inviteLinkCreatorHint);
     }
 
     function updateUserUI(user) {
@@ -5698,7 +5705,8 @@ export class DesktopServer {
       var deadline = Date.now() + 120000;
       function check() {
         if (attempt !== githubLoginVersion) return;
-        fetch('/api/status?light=1', { signal: AbortSignal.timeout(5000) })
+        var signal = window.AbortSignal && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
+        fetch('/api/status?light=1', { signal: signal })
           .then(function(r) { return r.json(); })
           .then(function(data) {
             if (attempt !== githubLoginVersion) return;
@@ -5791,7 +5799,7 @@ export class DesktopServer {
           if (attempt !== githubLoginVersion) return;
           if (data.status === 'success' && data.session && data.user) {
             closeGithubModal();
-            loadInitialStatus(true);
+            loadInitialStatus();
           } else if (['expired', 'denied', 'error'].includes(data.status)) {
             resetGithubSignIn();
             showAuthError(data.error || 'GitHub sign-in stopped. Try again.');
@@ -5859,7 +5867,7 @@ export class DesktopServer {
         if (accountVersion !== accountViewVersion) return;
         if (data.success && data.githubUser && data.user) {
           closeGithubModal();
-          loadInitialStatus(true);
+          loadInitialStatus();
         } else {
           showToast('GitHub Error: ' + (data.error || 'Invalid token'), true);
         }
@@ -5957,6 +5965,7 @@ export class DesktopServer {
     function clearAccountView() {
       resetGithubSignIn();
       clearAccountData();
+      __initialJoinToken = '';
       closeGithubModal();
       showScreen('screenAuth');
       document.getElementById('authBtnDeviceFlow').focus();
