@@ -73,18 +73,20 @@ export class GitHubAuthService {
   }
 
   public async validateTokenOnline(): Promise<{ valid: boolean; expired?: boolean; reason?: string }> {
-    if (!this.currentToken) {
+    const token = this.currentToken;
+    if (!token) {
       return { valid: false, reason: 'Not signed in' };
     }
     try {
       const res = await fetch('https://api.github.com/user', {
         headers: {
-          Authorization: `Bearer ${this.currentToken}`,
+          Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github.v3+json',
           'User-Agent': 'Codiwi-Desktop/0.1.1',
         },
         signal: AbortSignal.timeout(4000),
       });
+      if (token !== this.currentToken) return { valid: false, reason: 'GitHub session changed' };
       if (res.status === 401) {
         this.tokenExpired = true;
         return { valid: false, expired: true, reason: 'GitHub session expired. Please sign in again.' };
@@ -165,7 +167,7 @@ export class GitHubAuthService {
     const effectiveClientId = clientId || process.env.GITHUB_CLIENT_ID || 'codesync_desktop_client';
     const redirectUri = encodeURIComponent(process.env.GITHUB_REDIRECT_URI || 'http://localhost:7995/api/github/callback');
     const state = Math.random().toString(36).substring(2, 12);
-    return `https://github.com/login/oauth/authorize?client_id=${effectiveClientId}&redirect_uri=${redirectUri}&scope=read:user%20user:email%20repo&state=${state}`;
+    return `https://github.com/login/oauth/authorize?client_id=${effectiveClientId}&redirect_uri=${redirectUri}&scope=read:user%20user:email%20repo&state=${state}&prompt=select_account`;
   }
 
   public async exchangeOAuthCode(code: string): Promise<GitHubUser> {
@@ -236,11 +238,11 @@ export class GitHubAuthService {
     };
 
     if (generation !== this.credentialGeneration) throw new Error('This sign-in was cancelled.');
+    await this.saveToken(cleanToken, user, generation);
+    if (generation !== this.credentialGeneration) throw new Error('This sign-in was cancelled.');
     this.currentToken = cleanToken;
     this.currentUser = user;
     this.tokenExpired = false;
-    await this.saveToken(cleanToken, user, generation);
-    if (generation !== this.credentialGeneration) throw new Error('This sign-in was cancelled.');
 
     return user;
   }

@@ -340,7 +340,7 @@ export class DesktopServer {
         githubUsername: savedGhUser.login,
         githubAvatar: savedGhUser.avatar_url,
       };
-    } else if (savedSession && !this.userSession) {
+    } else if (savedSession && !this.userSession && !savedSession.userId.startsWith('usr_gh_')) {
       this.userSession = {
         userId: savedSession.userId,
         displayName: savedSession.displayName,
@@ -1198,7 +1198,7 @@ export class DesktopServer {
       return;
     }
 
-    if (method === 'GET' && (pathname === '/assets/codiwi-icon.jpg' || pathname === '/assets/codiwi-wordmark.jpg')) {
+    if (method === 'GET' && ['/assets/codiwi-icon.jpg', '/assets/codiwi-wordmark.jpg', '/assets/codiwi-mark.svg'].includes(pathname)) {
       const fileName = path.basename(pathname);
       const moduleDir = path.dirname(fileURLToPath(import.meta.url));
       const candidates = [
@@ -1209,7 +1209,7 @@ export class DesktopServer {
       ];
       const assetPath = candidates.find((p) => fs.existsSync(p));
       if (assetPath) {
-        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
+        res.writeHead(200, { 'Content-Type': fileName.endsWith('.svg') ? 'image/svg+xml' : 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
         fs.createReadStream(assetPath).pipe(res);
       } else {
         res.writeHead(404);
@@ -1314,7 +1314,7 @@ export class DesktopServer {
         projects: this.accountProjects(),
         daemon: this.daemonManager.getStatus(),
         computer: fullStatus?.computer,
-        githubUser: this.githubAuthService.getSavedUser(),
+        githubUser: this.userSession?.githubConnected ? this.githubAuthService.getSavedUser() : null,
         fullStatus,
         activities: this.syncActivities,
         pendingDeepLink: this.pendingDeepLink,
@@ -1867,12 +1867,12 @@ export class DesktopServer {
       this.userSession = null;
       this.connectedProject = null;
       this.pendingDeepLink = null;
+      this.currentStep = 'AUTH';
       this.githubAuthService.disconnect();
       this.pairingService.disconnectComputer();
       this.scheduleJoinCheck();
       await Promise.all([...this.projectRuntimes.keys()].map(id => this.stopProject(id)));
-      this.currentStep = 'LANDING';
-      this.sendJson(res, 200, { success: true, step: this.currentStep });
+      this.sendJson(res, 200, { success: true, step: this.currentStep, user: this.userSession });
       return;
     }
 
@@ -2049,7 +2049,7 @@ export class DesktopServer {
 
     // --- REAL GITHUB OAUTH & INTEGRATION ENDPOINTS (PART 1) ---
 
-    if (method === 'POST' && pathname === '/api/auth/github') {
+    if (method === 'POST' && (pathname === '/api/auth/github' || pathname === '/api/github/authenticate')) {
       let bodyStr = '';
       req.on('data', (c) => (bodyStr += c));
       req.on('end', async () => {
@@ -2061,25 +2061,18 @@ export class DesktopServer {
           }
 
           const ghUser = await this.githubAuthService.authenticateWithToken(token);
-
-          this.userSession = {
-            userId: `usr_gh_${ghUser.login}`,
-            displayName: ghUser.name || ghUser.login,
-            userEmail: ghUser.email || `${ghUser.login}@users.noreply.github.com`,
-            githubConnected: true,
-            githubUsername: ghUser.login,
-            githubAvatar: ghUser.avatar_url,
-          };
-
-          await this.pairingService.authorizeComputer({
-            pairingCode: 'github_desktop_signup',
-            userId: this.userSession.userId,
-            displayName: this.userSession.displayName,
-            userEmail: this.userSession.userEmail,
-          });
-
           void this.afterGithubSignIn().catch(() => {});
-          this.sendJson(res, 200, { success: true, user: this.userSession, githubUser: ghUser, step: this.currentStep });
+
+          if (this.userSession) {
+            await this.pairingService.authorizeComputer({
+              pairingCode: 'github_desktop',
+              userId: this.userSession.userId,
+              displayName: this.userSession.displayName,
+              userEmail: this.userSession.userEmail,
+            });
+          }
+
+          this.sendJson(res, 200, { success: true, githubUser: ghUser, user: this.userSession, userSession: this.userSession, step: this.currentStep });
         } catch (err: any) {
           this.sendJson(res, 400, { error: err.message });
         }
@@ -2235,37 +2228,6 @@ export class DesktopServer {
       return;
     }
 
-    if (method === 'POST' && pathname === '/api/github/authenticate') {
-      let bodyStr = '';
-      req.on('data', (c) => (bodyStr += c));
-      req.on('end', async () => {
-        try {
-          const body = JSON.parse(bodyStr || '{}');
-          const token = body.token || body.code;
-          if (!token) {
-            throw new Error('GitHub access token or OAuth authorization code is required.');
-          }
-
-          const ghUser = await this.githubAuthService.authenticateWithToken(token);
-          void this.afterGithubSignIn().catch(() => {});
-
-          if (this.userSession) {
-            await this.pairingService.authorizeComputer({
-              pairingCode: 'github_desktop',
-              userId: this.userSession.userId,
-              displayName: this.userSession.displayName,
-              userEmail: this.userSession.userEmail,
-            });
-          }
-
-          this.sendJson(res, 200, { success: true, githubUser: ghUser, userSession: this.userSession, step: this.currentStep });
-        } catch (err: any) {
-          this.sendJson(res, 400, { error: err.message });
-        }
-      });
-      return;
-    }
-
     if (method === 'POST' && pathname === '/api/protocol-handler') {
       let bodyStr = '';
       req.on('data', (c) => (bodyStr += c));
@@ -2373,11 +2335,17 @@ export class DesktopServer {
 
     if (method === 'GET' && pathname === '/api/github/repos') {
       try {
-        if (!this.githubAuthService.isConnected()) {
+        const account = this.userSession;
+        const token = this.githubAuthService.getToken();
+        if (!account?.githubConnected || !token) {
           this.sendJson(res, 401, { error: 'GitHub is not authenticated.', tokenExpired: true });
           return;
         }
         const repos = await this.githubAuthService.fetchRealRepositories();
+        if (this.userSession?.userId !== account.userId || this.githubAuthService.getToken() !== token) {
+          this.sendJson(res, 409, { error: 'The GitHub account changed. Reload repositories.' });
+          return;
+        }
         this.sendJson(res, 200, { success: true, repos });
       } catch (err: any) {
         const isExpired = String(err?.message || '').includes('TOKEN_EXPIRED');
@@ -2464,7 +2432,7 @@ export class DesktopServer {
             }
           }
           const { status, user, error, interval } = result;
-          this.sendJson(res, 200, { status, user, error, interval });
+          this.sendJson(res, 200, { status, user, session: status === 'success' ? this.userSession : undefined, error, interval });
         } catch (err: any) {
           this.sendJson(res, 400, { status: 'error', error: err.message });
         }
@@ -3770,36 +3738,20 @@ export class DesktopServer {
     <div id="screenAuth" class="auth-container ${initialStep === 'LANDING' || initialStep === 'AUTH' ? '' : 'hidden'}">
       <div class="auth-box-modern">
         <div class="auth-brand-lockup">
-          <svg width="32" height="24" viewBox="0 0 44 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Codiwi Logo">
-            <path d="M12.5 2L3 11.5C1.5 13 1.5 15.5 3 17L10.5 24.5C12 26 14.5 26 16 24.5L26.5 14L22.5 10L13.5 19L7.5 13L15.5 5H27.5L30.5 2H12.5Z" fill="#111111"/>
-            <path d="M31.5 30L41 20.5C42.5 19 42.5 16.5 41 15L33.5 7.5C32 6 29.5 6 28 7.5L17.5 18L21.5 22L30.5 13L36.5 19L28.5 27H16.5L13.5 30H31.5Z" fill="#111111"/>
-          </svg>
+          <img src="/assets/codiwi-mark.svg" width="36" height="22" alt="" />
           <span class="auth-brand-text">Codiwi</span>
         </div>
 
         <h1 class="auth-title">Sign in to Codiwi</h1>
         <p class="auth-subtitle">Collaborate across local folders and GitHub in real time.</p>
 
-        <div id="authSavedUserBox" style="display:none; margin-bottom:1rem; padding:10px 12px; background:#fafafa; border:1px solid #e4e4e7; border-radius:9px; text-align:left;">
-          <div style="display:flex; align-items:center; justify-content:space-between;">
-            <div style="display:flex; align-items:center; gap:9px;">
-              <img id="authSavedUserAvatar" src="" style="width:28px; height:28px; border-radius:50%; border:1px solid #d4d4d8;" />
-              <div>
-                <div id="authSavedUserName" style="font-size:13px; font-weight:600; color:#111111;"></div>
-                <div id="authSavedUserLogin" style="font-size:11.5px; color:#71717a;"></div>
-              </div>
-            </div>
-            <button type="button" class="btn btn-secondary" style="height:28px; padding:0 10px; font-size:12px;" onclick="resumeSavedSession()">Resume →</button>
-          </div>
-        </div>
-
-        <div id="authInlineError" style="display:none; margin-bottom:1rem; padding:9px 12px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:12.5px; text-align:left; line-height:1.4;"></div>
+        <div id="authInlineError" role="alert" style="display:none; margin-bottom:1rem; padding:9px 12px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:12.5px; text-align:left; line-height:1.4;"></div>
 
         <button id="authBtnDeviceFlow" type="button" class="btn-github-startup" onclick="startProfessionalGithubLogin()">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
             <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
           </svg>
-          <span>Continue with GitHub</span>
+          <span id="authGithubLabel">Sign in with GitHub</span>
         </button>
 
         <div id="authDeviceCodeBox" class="auth-device-pill-card" style="display:none;">
@@ -3818,7 +3770,7 @@ export class DesktopServer {
           <div style="font-size:14px; font-weight:600; color:#111111; margin-bottom:4px;">Signing in via browser</div>
           <div style="font-size:12.5px; color:#71717a; margin-bottom:10px;">Approve Codiwi on GitHub to continue.</div>
           <div style="font-size:12px; color:#52525b; display:flex; align-items:center; justify-content:center;">
-            <span class="pulse-dot"></span> Waiting for browser callback...
+            <span class="pulse-dot"></span> Waiting for GitHub…
           </div>
         </div>
 
@@ -4936,6 +4888,9 @@ export class DesktopServer {
     var currentUser = null;
     var currentProject = null;
     var currentGithubUser = null;
+    var accountViewVersion = 0;
+    var githubLoginVersion = 0;
+    var githubLoginTimer;
     var fetchedRepos = [];
     var savedProjectsList = [];
     var selectedRepoFullName = '';
@@ -5412,8 +5367,8 @@ export class DesktopServer {
     }
 
     // INITIALIZATION & STATUS LOADING
-    function loadInitialStatus() {
-      if (typeof __initialJoinToken !== 'undefined' && __initialJoinToken) {
+    function loadInitialStatus(afterSignIn) {
+      if (!afterSignIn && typeof __initialJoinToken !== 'undefined' && __initialJoinToken) {
         showScreen('screenJoinInvitation');
         var invInit = (typeof __initialInvite !== 'undefined' && __initialInvite) ? __initialInvite : {};
         inviteLinkRepoHint = invInit.repo || '';
@@ -5426,57 +5381,40 @@ export class DesktopServer {
         return;
       }
 
+      var accountVersion = accountViewVersion;
       fetch('/api/status?light=1')
         .then(function(res) { return res.json(); })
         .then(function(data) {
+          if (accountVersion !== accountViewVersion) return;
           showDesktopUpdate(data.update);
-          if (data.githubUser) {
-            currentGithubUser = data.githubUser;
-            updateGithubUI(data.githubUser);
-            renderProjectsStats();
-          }
-          if (data.user) {
-            currentUser = data.user;
-            updateUserUI(currentUser);
-          }
-          if (data.pendingDeepLink && currentUser) {
-            handlePendingDeepLink(data.pendingDeepLink);
-            return;
-          }
-          if (data.project) {
-            currentProject = data.project;
-            updateProjectUI(currentProject);
-            renderConflicts(data.conflicts || [], Boolean(data.e2eeActive));
-            updateAccessIndicators(data.pendingAccessCount || 0, data.requireApproval, data.autoSyncGithub, Boolean(data.githubTokenExpired));
-            updateProjectSyncStatus(data);
-            loadUserRepos();
-            goToProjectsHome();
-          } else if (currentUser) {
-            loadUserRepos();
-            goToProjectsHome();
-          } else {
-            showScreen('screenAuth');
-            fetch('/api/github/oauth-status')
-              .then(function(r) { return r.json(); })
-              .then(function(os) {
-                if (os.configured) {
-                  var badge = document.getElementById('authOAuthStatusBadge');
-                  if (badge) {
-                    badge.innerHTML = '<span style="display:inline-flex; align-items:center; gap:0.35rem; padding:0.2rem 0.6rem; background:#141414; border-radius:999px; border:1px solid #262626; color:#e5e5e5;"><span class="pulse-dot"></span> 1-Click GitHub OAuth Active</span>';
-                  }
-                }
-
-              })
-              .catch(function() {});
-          }
-
-          if (data.activities && data.activities.length > 0) {
-            renderActivityFeed(data.activities);
-          }
+          if (data.user) showSignedInAccount(data);
+          else clearAccountView();
         })
-        .catch(function(e) {
-          console.error('Status load error:', e);
+        .catch(function() {
+          showScreen('screenAuth');
+          showAuthError('Could not read your Codiwi session. Try signing in again.');
         });
+    }
+
+    function showSignedInAccount(data) {
+      if (!data.user) return;
+      if (!currentUser || currentUser.userId !== data.user.userId) clearAccountData();
+      resetGithubSignIn();
+      currentUser = data.user;
+      currentGithubUser = currentUser.githubConnected ? data.githubUser || null : null;
+      currentProject = data.project || null;
+      updateUserUI(currentUser);
+      if (currentGithubUser) updateGithubUI(currentGithubUser);
+      if (currentProject) {
+        updateProjectUI(currentProject);
+        renderConflicts(data.conflicts || [], Boolean(data.e2eeActive));
+        updateAccessIndicators(data.pendingAccessCount || 0, data.requireApproval, data.autoSyncGithub, Boolean(data.githubTokenExpired));
+        updateProjectSyncStatus(data);
+      }
+      if (data.activities && data.activities.length) renderActivityFeed(data.activities);
+      loadUserRepos();
+      if (data.pendingDeepLink) handlePendingDeepLink(data.pendingDeepLink);
+      else goToProjectsHome();
     }
 
     function updateUserUI(user) {
@@ -5674,74 +5612,41 @@ export class DesktopServer {
       });
     }
 
-    function resumeSavedSession() {
-      fetch('/api/status')
-        .then(function(res) { return res.json(); })
-        .then(function(d) {
-          if (d.githubUser) {
-            currentGithubUser = d.githubUser;
-            updateGithubUI(d.githubUser);
-            if (d.user) { currentUser = d.user; updateUserUI(d.user); }
-            showToast('✓ Resumed session as @' + d.githubUser.login, false);
-            loadUserRepos();
-            if (d.project) {
-              currentProject = d.project;
-              updateProjectUI(currentProject);
-              showScreen('screenDashboard');
-            } else {
-              showScreen('screenOnboarding');
-              gotoWizardStep(3);
-            }
-          } else {
-            showToast('No active decrypted token. Please sign in.', true);
-          }
-        })
-        .catch(function(e) {
-          showToast('Resume error: ' + e.message, true);
-        });
-    }
-
     function startProfessionalGithubLogin() {
-      showAuthError('');
+      resetGithubSignIn();
+      var attempt = githubLoginVersion;
       var btn = document.getElementById('authBtnDeviceFlow');
-      if (btn) {
-        btn.innerHTML = '<span class="pulse-dot" style="background:#000000;"></span> Connecting to GitHub...';
-        btn.style.opacity = '0.85';
-        btn.disabled = true;
-      }
+      btn.disabled = true;
+      document.getElementById('authGithubLabel').textContent = 'Connecting to GitHub…';
 
       fetch('/api/github/auth-url')
         .then(function(res) { return res.json(); })
         .then(function(data) {
+          if (attempt !== githubLoginVersion) return;
           if (data && data.mode === 'device_flow') {
-            startDeviceFlowDirect(btn);
+            startDeviceFlowDirect(attempt);
           } else if (data && data.configured && data.authUrl) {
-            var waitingBox = document.getElementById('authOAuthWaitingBox');
-            if (waitingBox) waitingBox.style.display = 'block';
-            if (btn) btn.style.display = 'none';
-
+            document.getElementById('authOAuthWaitingBox').style.display = 'block';
+            document.getElementById('authGithubLabel').textContent = 'Waiting for GitHub…';
             openExternalSafe(data.authUrl);
-            showToast('Opened GitHub authorization in your browser.', false);
-            pollOAuthCompletion();
+            pollOAuthCompletion(attempt);
           } else {
-            var gw = (data && data.gatewayUrl) ? data.gatewayUrl : 'https://www.codiwi.com';
-            var errMsg = 'GitHub OAuth on ' + gw + ' is not configured yet (HTTP ' + ((data && data.gatewayStatus) || 'unreachable') + '). Set GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET on ' + gw + ' and redeploy, or use a Personal Access Token below.';
-            showAuthError(errMsg);
-            showToast('Auth server not configured yet.', true);
-            resetAuthBtn(btn);
+            resetGithubSignIn();
+            showAuthError('GitHub sign-in is unavailable. Check your connection and try again.');
           }
         })
-        .catch(function(e) {
-          var errMsg = 'Could not reach local auth service: ' + e.message;
-          showAuthError(errMsg);
-          resetAuthBtn(btn);
+        .catch(function() {
+          if (attempt !== githubLoginVersion) return;
+          resetGithubSignIn();
+          showAuthError('Could not start GitHub sign-in. Try again.');
         });
     }
 
-    function startDeviceFlowDirect(btn) {
+    function startDeviceFlowDirect(attempt) {
       fetch('/api/github/device-code', { method: 'POST' })
         .then(function(res) { return res.json(); })
         .then(function(data) {
+          if (attempt !== githubLoginVersion) return;
           if (data && data.success && data.user_code) {
             var box = document.getElementById('authDeviceCodeBox');
             var codeText = document.getElementById('authDeviceUserCode');
@@ -5750,7 +5655,7 @@ export class DesktopServer {
             if (codeText) codeText.innerText = data.user_code;
             if (link) link.href = fullUrl;
             if (box) box.style.display = 'block';
-            if (btn) btn.style.display = 'none';
+            document.getElementById('authGithubLabel').textContent = 'Waiting for GitHub…';
 
             try {
               if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -5761,56 +5666,55 @@ export class DesktopServer {
             openExternalSafe(fullUrl);
             showToast('Opened GitHub in browser. Code ' + data.user_code + ' copied!', false);
 
-            pollDeviceCode(data.client_id, data.device_code, data.interval || 5);
+            pollDeviceCode(data.client_id, data.device_code, data.interval || 5, attempt);
           } else {
             var errMsg = (data && data.error) ? data.error : 'Could not reach GitHub. Check your internet connection or use a Personal Access Token.';
+            resetGithubSignIn();
             showAuthError(errMsg);
             showToast(errMsg, true);
-            resetAuthBtn(btn);
           }
         })
         .catch(function(e) {
+          if (attempt !== githubLoginVersion) return;
+          resetGithubSignIn();
           var errMsg = 'Could not connect to local auth service: ' + e.message;
           showAuthError(errMsg);
           showToast(errMsg, true);
-          resetAuthBtn(btn);
         });
     }
 
-    function resetAuthBtn(btn) {
-      if (btn) {
-        btn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg><span>Continue with GitHub</span>';
-        btn.style.opacity = '1';
-        btn.style.display = 'flex';
-        btn.disabled = false;
-      }
+    function resetGithubSignIn() {
+      githubLoginVersion++;
+      clearTimeout(githubLoginTimer);
+      document.getElementById('authBtnDeviceFlow').disabled = false;
+      document.getElementById('authGithubLabel').textContent = 'Sign in with GitHub';
+      document.getElementById('authOAuthWaitingBox').style.display = 'none';
+      document.getElementById('authDeviceCodeBox').style.display = 'none';
+      document.getElementById('authDeviceUserCode').textContent = '----';
+      showAuthError('');
     }
 
-    function pollOAuthCompletion() {
-      var checkTimer = setInterval(function() {
-        fetch('/api/status')
+    function pollOAuthCompletion(attempt) {
+      var deadline = Date.now() + 120000;
+      function check() {
+        if (attempt !== githubLoginVersion) return;
+        fetch('/api/status?light=1', { signal: AbortSignal.timeout(5000) })
           .then(function(r) { return r.json(); })
           .then(function(data) {
-            if (data.githubUser || (data.user && data.user.githubConnected)) {
-              clearInterval(checkTimer);
-              var waitingBox = document.getElementById('authOAuthWaitingBox');
-              if (waitingBox) waitingBox.style.display = 'none';
-
-              currentGithubUser = data.githubUser;
-              currentUser = data.user;
-              if (currentGithubUser) updateGithubUI(currentGithubUser);
-              if (currentUser) updateUserUI(currentUser);
-              showToast('✓ Welcome, @' + (currentGithubUser ? currentGithubUser.login : (currentUser ? currentUser.displayName : 'Developer')) + '! Signed in successfully.', false);
-              loadUserRepos();
-              if (data.project) {
-                currentProject = data.project;
-                updateProjectUI(currentProject);
-              }
-              goToProjectsHome();
-            }
+            if (attempt !== githubLoginVersion) return;
+            if (data.user && data.user.githubConnected && data.githubUser) showSignedInAccount(data);
           })
-          .catch(function() {});
-      }, 1500);
+          .catch(function() {})
+          .then(function() {
+            if (attempt !== githubLoginVersion) return;
+            if (Date.now() < deadline) githubLoginTimer = setTimeout(check, 1500);
+            else {
+              resetGithubSignIn();
+              showAuthError('GitHub sign-in timed out. Choose Sign in with GitHub to try again.');
+            }
+          });
+      }
+      githubLoginTimer = setTimeout(check, 1500);
     }
 
     function togglePatSection() {
@@ -5869,55 +5773,40 @@ export class DesktopServer {
         });
     }
 
-    function pollDeviceCode(clientId, deviceCode, intervalSec) {
+    function pollDeviceCode(clientId, deviceCode, intervalSec, attempt) {
+      attempt = attempt === undefined ? githubLoginVersion : attempt;
       var interval = Math.max(intervalSec || 5, 5) * 1000;
+      function schedule() {
+        if (attempt === githubLoginVersion) githubLoginTimer = setTimeout(poll, interval);
+      }
       function poll() {
+        if (attempt !== githubLoginVersion) return;
         fetch('/api/github/device-poll', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ clientId: clientId, deviceCode: deviceCode })
         })
         .then(function(res) { return res.json(); })
-        .then(function(resData) {
-          if (resData.status === 'success' && resData.user) {
+        .then(function(data) {
+          if (attempt !== githubLoginVersion) return;
+          if (data.status === 'success' && data.session && data.user) {
             closeGithubModal();
-            currentGithubUser = resData.user;
-            updateGithubUI(currentGithubUser);
-            if (resData.user) {
-              currentUser = {
-                userId: 'usr_gh_' + resData.user.login,
-                displayName: resData.user.name || resData.user.login,
-                userEmail: resData.user.email || (resData.user.login + '@users.noreply.github.com')
-              };
-              updateUserUI(currentUser);
-            }
-            showToast('✓ Successfully authenticated as @' + currentGithubUser.login + '!', false);
-            loadUserRepos();
-            if (typeof __initialJoinToken !== 'undefined' && __initialJoinToken) {
-              showScreen('screenJoinInvitation');
-              loadInviteDetails(__initialJoinToken);
-            } else if (!document.getElementById('screenAuth').classList.contains('hidden')) {
-              goToProjectsHome();
-            }
-          } else if (resData.status === 'expired' || resData.status === 'denied') {
-            showAuthError(resData.error || 'GitHub authorization expired or cancelled.');
-            showToast(resData.error || 'Authentication stopped', true);
-            var authBox = document.getElementById('authDeviceCodeBox');
-            var authBtn = document.getElementById('authBtnDeviceFlow');
-            if (authBox) authBox.style.display = 'none';
-            if (authBtn) { authBtn.style.display = 'flex'; resetAuthBtn(authBtn); }
+            loadInitialStatus(true);
+          } else if (['expired', 'denied', 'error'].includes(data.status)) {
+            resetGithubSignIn();
+            showAuthError(data.error || 'GitHub sign-in stopped. Try again.');
             var btn = document.getElementById('btnStartDeviceFlow');
             var box = document.getElementById('deviceCodeBox');
             if (box) box.style.display = 'none';
             if (btn) { btn.style.display = 'block'; btn.innerText = 'Get Verification Code'; }
           } else {
-            if (resData.status === 'slow_down') interval = Math.max(interval + 5000, (resData.interval || 0) * 1000);
-            setTimeout(poll, interval);
+            if (data.status === 'slow_down') interval = Math.max(interval + 5000, (data.interval || 0) * 1000);
+            schedule();
           }
         })
-        .catch(function() { setTimeout(poll, interval); });
+        .catch(schedule);
       }
-      setTimeout(poll, interval);
+      schedule();
     }
 
     function submitModalGithubToken() {
@@ -5959,6 +5848,7 @@ export class DesktopServer {
     }
 
     function submitGithubToken(token) {
+      var accountVersion = accountViewVersion;
       fetch('/api/auth/github', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5966,18 +5856,10 @@ export class DesktopServer {
       })
       .then(function(res) { return res.json(); })
       .then(function(data) {
-        if (data.success && data.githubUser) {
-          currentGithubUser = data.githubUser;
-          updateGithubUI(currentGithubUser);
-          if (data.user) {
-            currentUser = data.user;
-            updateUserUI(currentUser);
-          }
-          showToast('Connected as @' + currentGithubUser.login + '!', false);
-          loadUserRepos();
-          if (document.getElementById('screenAuth').classList.contains('hidden') === false) {
-            goToProjectsHome();
-          }
+        if (accountVersion !== accountViewVersion) return;
+        if (data.success && data.githubUser && data.user) {
+          closeGithubModal();
+          loadInitialStatus(true);
         } else {
           showToast('GitHub Error: ' + (data.error || 'Invalid token'), true);
         }
@@ -5992,7 +5874,7 @@ export class DesktopServer {
         .then(function(res) { return res.json(); })
         .then(function(data) {
           if (data.success) {
-            if (data.step === 'LANDING') { clearAccountView(); return; }
+            if (!data.user) { clearAccountView(); return; }
             currentUser = data.user;
             updateUserUI(currentUser);
             currentGithubUser = null;
@@ -6043,30 +5925,55 @@ export class DesktopServer {
       });
     }
 
-    function clearAccountView() {
+    function clearAccountData() {
+      accountViewVersion++;
       currentUser = null;
       currentGithubUser = null;
       currentProject = null;
+      selectedRepoFullName = '';
+      activeDetailRepo = null;
+      activeRepoDetailProjId = null;
       fetchedRepos = [];
       savedProjectsList = [];
+      sidebarReposUnavailable = false;
       seenJoinStatuses = Object.create(null);
       updateUserUI(null);
-      renderSidebarRepos([]);
+      renderSidebarRepos();
       renderJoinRequests([]);
+      renderProjectsCards();
+      document.getElementById('repoListContainer').replaceChildren();
+      document.getElementById('authPatTokenInput').value = '';
+      document.getElementById('patSectionCollapse').style.display = 'none';
+      document.getElementById('patToggleIcon').textContent = '↓';
+      document.getElementById('githubReconnectBanner').classList.add('hidden');
+      var accountPill = document.getElementById('homeGhAccountPill');
+      if (accountPill) accountPill.textContent = '';
+      var modalToken = document.getElementById('modalGhPatInput');
+      if (modalToken) modalToken.value = '';
       var badge = document.getElementById('headerGithubStatus');
       if (badge) { badge.innerText = ''; badge.style.display = 'none'; }
+    }
+
+    function clearAccountView() {
+      resetGithubSignIn();
+      clearAccountData();
+      closeGithubModal();
       showScreen('screenAuth');
+      document.getElementById('authBtnDeviceFlow').focus();
     }
 
     function handleLogout() {
       fetch('/api/auth/logout', { method: 'POST' })
-        .then(function(res) { return res.json(); })
+        .then(function(res) {
+          if (!res.ok) throw new Error('Could not sign out. Try again.');
+          return res.json();
+        })
         .then(function() {
           clearAccountView();
           showToast('Signed out of Codiwi.', false);
         })
         .catch(function(e) {
-          showToast('Logout error: ' + e.message, true);
+          showToast(e.message, true);
         });
     }
 
@@ -6091,11 +5998,12 @@ export class DesktopServer {
     }
 
     function loadUserRepos() {
-      var requestedAccount = currentUser && currentUser.userId;
+      if (!currentUser || !currentUser.githubConnected) return;
+      var requestedAccount = accountViewVersion;
       fetch('/api/github/repos')
         .then(function(res) { return res.json().then(function(d) { return { status: res.status, data: d }; }); })
         .then(function(resp) {
-          if ((currentUser && currentUser.userId) !== requestedAccount) return;
+          if (accountViewVersion !== requestedAccount) return;
           var data = resp.data || {};
           if (data.success && data.repos) {
             sidebarReposUnavailable = false;
@@ -6116,7 +6024,7 @@ export class DesktopServer {
           }
         })
         .catch(function() {
-          if ((currentUser && currentUser.userId) !== requestedAccount) return;
+          if (accountViewVersion !== requestedAccount) return;
           sidebarReposUnavailable = true;
           renderSidebarRepos();
         });
@@ -7684,11 +7592,16 @@ export class DesktopServer {
       if (statusRefreshTimer) clearTimeout(statusRefreshTimer);
       if (desktopWindowHidden || document.hidden || refreshingStatus) return;
       refreshingStatus = true;
-      var account = currentUser;
+      var accountVersion = accountViewVersion;
       fetch('/api/status?light=1').then(function(r) { return r.json(); })
         .then(function(d) {
           showDesktopUpdate(d.update);
-          if (account !== currentUser) return;
+          if (accountVersion !== accountViewVersion) return;
+          if ((d.user && d.user.userId) !== (currentUser && currentUser.userId)) {
+            if (d.user) showSignedInAccount(d);
+            else clearAccountView();
+            return;
+          }
           if (d.pendingDeepLink && currentUser) handlePendingDeepLink(d.pendingDeepLink);
           if (!currentUser) return;
           if (!document.getElementById('screenDashboard').classList.contains('hidden') && currentProject && d.project && d.project.projectId === currentProject.projectId) {

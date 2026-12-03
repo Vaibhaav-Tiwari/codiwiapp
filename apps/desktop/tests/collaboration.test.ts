@@ -111,6 +111,49 @@ test('Launch build uses its GitHub app and keeps the hosted relay when it is war
   assert.equal(saved.live, false);
 });
 
+test('GitHub sign-in updates the profile and sign-out clears it before a different account signs in', async context => {
+  let desktop = await runDesktop('github-account-switch');
+  context.after(() => desktop.server.stop());
+  const request = globalThis.fetch;
+  context.mock.method(globalThis, 'fetch', async (url: string | URL | Request, options?: RequestInit) => {
+    const headers = new Headers(options?.headers);
+    const username = headers.get('Authorization') === 'Bearer first-account' ? 'first-account' : 'other-account';
+    if (String(url) === 'https://api.github.com/user') {
+      return Response.json({ login: username, id: username === 'first-account' ? 1 : 2, name: username, email: username + '@example.test' });
+    }
+    if (String(url).startsWith('https://api.github.com/user/repos?')) {
+      return Response.json([{ id: 11, name: 'project', full_name: username + '/project' }]);
+    }
+    return request(url, options);
+  });
+
+  const first = await desktop.api('/api/auth/github', { token: 'first-account' });
+  assert.equal(first.user.githubUsername, 'first-account');
+  assert.equal((await desktop.api('/api/status?light=1')).githubUser.login, 'first-account');
+  assert.equal((await desktop.api('/api/github/repos')).repos[0].full_name, 'first-account/project');
+  const signedOut = await desktop.api('/api/auth/logout', {});
+  assert.equal(signedOut.step, 'AUTH');
+  assert.equal(signedOut.user, null);
+  assert.equal((await desktop.api('/api/status?light=1')).githubUser, null);
+  await desktop.api('/api/github/repos', undefined, 401);
+
+  const second = await desktop.api('/api/protocol-handler', { url: 'codiwi://auth?token=other-account' });
+  assert.equal(second.action, 'authenticated');
+  const status = await desktop.api('/api/status?light=1');
+  assert.equal(status.user.githubUsername, 'other-account');
+  assert.equal(status.githubUser.login, 'other-account');
+  assert.equal((await desktop.api('/api/github/repos')).repos[0].full_name, 'other-account/project');
+
+  // A saved computer pairing by itself cannot restore a GitHub account.
+  desktop.server.githubAuthService.disconnect();
+  await desktop.server.stop();
+  desktop = await runDesktop('github-account-switch');
+  const restored = await desktop.api('/api/status?light=1');
+  assert.equal(restored.user, null);
+  assert.equal(restored.githubUser, null);
+  await desktop.api('/api/github/repos', undefined, 401);
+});
+
 test('Two desktops isolate projects, gate invites and transfer encrypted snapshots and edits', { timeout: 240000 }, async context => {
   let leader = await runDesktop('leader-config');
   let member = await runDesktop('member-config');
