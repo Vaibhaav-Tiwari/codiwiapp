@@ -26,6 +26,7 @@ export interface CodeChangeFile {
 }
 
 export interface CodeChangeSet {
+  reviewBeforePublishing?: boolean;
   snapshot?: boolean;
   snapshotId?: string;
   recipientId?: string;

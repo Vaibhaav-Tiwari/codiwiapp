@@ -71,10 +71,18 @@ export interface AccessRequestRecord {
   requesterEmail?: string | null;
   requesterAvatar?: string | null;
   role: 'editor' | 'viewer';
+  publishGithub?: boolean;
   status: AccessRequestStatus;
   createdAt: string;
   decidedAt?: string | null;
   decidedBy?: string | null;
+}
+
+export interface WorkspacePublishingState {
+  managed: boolean;
+  revision: number;
+  draftRevision: number;
+  reviewedRevision: number;
 }
 
 export interface AnalyticsEventRecord {
@@ -198,6 +206,9 @@ export class CodiwiDatabase {
           UNIQUE (workspace_id, change_id)
         );
         CREATE INDEX IF NOT EXISTS codiwi_sync_created ON codiwi_sync_revisions (created_ms);
+        CREATE TABLE IF NOT EXISTS codiwi_publish_review (
+          workspace_id TEXT PRIMARY KEY, draft_revision BIGINT NOT NULL DEFAULT 0, reviewed_revision BIGINT NOT NULL DEFAULT 0
+        );
 
         CREATE TABLE IF NOT EXISTS codiwi_users (
           user_id TEXT PRIMARY KEY,
@@ -285,6 +296,7 @@ export class CodiwiDatabase {
           decided_by TEXT
         );
         ALTER TABLE codiwi_access_requests ADD COLUMN IF NOT EXISTS member_key_hash TEXT;
+        ALTER TABLE codiwi_access_requests ADD COLUMN IF NOT EXISTS publish_github BOOLEAN;
         CREATE INDEX IF NOT EXISTS idx_codiwi_access_ws ON codiwi_access_requests(workspace_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_codiwi_access_user ON codiwi_access_requests(workspace_id, requester_id);
         `);
@@ -842,6 +854,7 @@ export class CodiwiDatabase {
         requesterEmail: r.requester_email,
         requesterAvatar: r.requester_avatar,
         role: r.role === 'viewer' ? 'viewer' : 'editor',
+        publishGithub: r.publish_github ?? undefined,
         status: r.status,
         createdAt: new Date(r.created_at).toISOString(),
         decidedAt: r.decided_at ? new Date(r.decided_at).toISOString() : null,
@@ -858,7 +871,8 @@ export class CodiwiDatabase {
     requestId: string,
     decision: 'approved' | 'rejected' | 'revoked',
     decidedBy: string,
-    role?: 'editor' | 'viewer'
+    role?: 'editor' | 'viewer',
+    publishGithub?: boolean
   ): Promise<AccessRequestRecord | null> {
     await this.init();
     const now = new Date().toISOString();
@@ -869,11 +883,12 @@ export class CodiwiDatabase {
         SET status = $3,
             role = COALESCE($5, role),
             decided_at = $4::timestamptz,
-            decided_by = $6
+            decided_by = $6,
+            publish_github = COALESCE($7, publish_github)
         WHERE id = $1 AND workspace_id = $2
         RETURNING *
         `,
-        [requestId, workspaceId, decision, now, role || null, decidedBy]
+        [requestId, workspaceId, decision, now, role || null, decidedBy, publishGithub ?? null]
       );
       if (res.rows.length > 0) {
         const r = res.rows[0];
@@ -889,6 +904,7 @@ export class CodiwiDatabase {
           requesterEmail: r.requester_email,
           requesterAvatar: r.requester_avatar,
           role: r.role === 'viewer' ? 'viewer' : 'editor',
+          publishGithub: r.publish_github ?? undefined,
           status: r.status,
           createdAt: new Date(r.created_at).toISOString(),
           decidedAt: r.decided_at ? new Date(r.decided_at).toISOString() : now,
@@ -904,6 +920,7 @@ export class CodiwiDatabase {
     if (!req || req.workspaceId !== workspaceId) return null;
     req.status = decision;
     if (role) req.role = role;
+    if (publishGithub !== undefined) req.publishGithub = publishGithub;
     req.decidedAt = now;
     req.decidedBy = decidedBy;
     this.saveLocalSnapshot();
@@ -929,13 +946,13 @@ export class CodiwiDatabase {
 
   public async getAllAclSnapshot(): Promise<{
     policies: WorkspacePolicyRecord[];
-    approvedPairs: Array<{ workspaceId: string; userId: string; role: 'editor' | 'viewer'; memberKeyHash?: string | null }>;
+    approvedPairs: Array<{ workspaceId: string; userId: string; role: 'editor' | 'viewer'; memberKeyHash?: string | null; publishGithub?: boolean }>;
   }> {
     await this.init();
     if (this.pool) {
       const [pRes, aRes] = await Promise.all([
         this.pool.query(`SELECT * FROM codiwi_workspace_policies`),
-        this.pool.query(`SELECT workspace_id, requester_id, role, member_key_hash FROM codiwi_access_requests WHERE status = 'approved'`),
+        this.pool.query(`SELECT workspace_id, requester_id, role, member_key_hash, publish_github FROM codiwi_access_requests WHERE status = 'approved'`),
       ]);
       return {
         policies: pRes.rows.map((r: any) => ({
@@ -952,13 +969,14 @@ export class CodiwiDatabase {
           userId: r.requester_id,
           memberKeyHash: r.member_key_hash,
           role: r.role === 'viewer' ? 'viewer' : 'editor',
+          publishGithub: r.publish_github ?? undefined,
         })),
       };
     }
-    const approvedPairs: Array<{ workspaceId: string; userId: string; role: 'editor' | 'viewer'; memberKeyHash?: string | null }> = [];
+    const approvedPairs: Array<{ workspaceId: string; userId: string; role: 'editor' | 'viewer'; memberKeyHash?: string | null; publishGithub?: boolean }> = [];
     for (const r of this.accessRequests.values()) {
       if (r.status === 'approved') {
-        approvedPairs.push({ workspaceId: r.workspaceId, userId: r.requesterId, memberKeyHash: r.memberKeyHash, role: r.role === 'viewer' ? 'viewer' : 'editor' });
+        approvedPairs.push({ workspaceId: r.workspaceId, userId: r.requesterId, memberKeyHash: r.memberKeyHash, role: r.role === 'viewer' ? 'viewer' : 'editor', publishGithub: r.publishGithub });
       }
     }
     return {
@@ -977,6 +995,7 @@ export class CodiwiDatabase {
         db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
         db.exec(`
           CREATE TABLE IF NOT EXISTS heads (workspace_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS publish_review (workspace_id TEXT PRIMARY KEY, draft_revision INTEGER NOT NULL DEFAULT 0, reviewed_revision INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS revisions (
             workspace_id TEXT NOT NULL, revision INTEGER NOT NULL, change_id TEXT NOT NULL,
             payload TEXT NOT NULL, created_ms INTEGER NOT NULL,
@@ -990,7 +1009,46 @@ export class CodiwiDatabase {
     return this.syncSqlite;
   }
 
-  public async storeSyncRevision(workspace: string, change: string, payload: string): Promise<number> {
+  public async enablePublishingControls(workspace: string): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.query(`INSERT INTO codiwi_publish_review (workspace_id, draft_revision)
+        VALUES ($1, COALESCE((SELECT revision FROM codiwi_sync_heads WHERE workspace_id = $1), 0)) ON CONFLICT DO NOTHING`, [workspace]);
+    } else {
+      (await this.openSyncSqlite()).prepare(`INSERT OR IGNORE INTO publish_review (workspace_id, draft_revision)
+        VALUES (?, COALESCE((SELECT revision FROM heads WHERE workspace_id = ?), 0))`).run(workspace, workspace);
+    }
+  }
+
+  public async getPublishingState(workspace: string): Promise<WorkspacePublishingState> {
+    await this.init();
+    if (this.getBackendMode() === 'memory') return { managed: false, revision: 0, draftRevision: 0, reviewedRevision: 0 };
+    const sql = (review: string, heads: string, parameter: string) =>
+      `SELECT r.workspace_id, r.draft_revision, r.reviewed_revision, h.revision
+       FROM (SELECT CAST(${parameter} AS TEXT) AS workspace_id) w
+       LEFT JOIN ${review} r ON r.workspace_id = w.workspace_id
+       LEFT JOIN ${heads} h ON h.workspace_id = w.workspace_id`;
+    const row = this.pool
+      ? (await this.pool.query(sql('codiwi_publish_review', 'codiwi_sync_heads', '$1'), [workspace])).rows[0]
+      : (await this.openSyncSqlite()).prepare(sql('publish_review', 'heads', '?')).get(workspace);
+    return {
+      managed: Boolean(row?.workspace_id),
+      revision: Number(row?.revision ?? 0),
+      draftRevision: Number(row?.draft_revision ?? 0),
+      reviewedRevision: Number(row?.reviewed_revision ?? 0),
+    };
+  }
+
+  public async confirmPublishingReview(workspace: string, revision: number): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.query('UPDATE codiwi_publish_review SET reviewed_revision = GREATEST(reviewed_revision, $2) WHERE workspace_id = $1 AND $2 <= (SELECT revision FROM codiwi_sync_heads WHERE workspace_id = $1)', [workspace, revision]);
+    } else {
+      (await this.openSyncSqlite()).prepare('UPDATE publish_review SET reviewed_revision = MAX(reviewed_revision, ?) WHERE workspace_id = ? AND ? <= (SELECT revision FROM heads WHERE workspace_id = ?)').run(revision, workspace, revision, workspace);
+    }
+  }
+
+  public async storeSyncRevision(workspace: string, change: string, payload: string, reviewRequired = false, author?: string): Promise<number> {
     await this.init();
     const createdAt = Date.now();
     if (this.pool) {
@@ -1005,6 +1063,14 @@ export class CodiwiDatabase {
         )).rows[0].revision);
         if (!existing.rows.length) {
           await client.query('INSERT INTO codiwi_sync_revisions VALUES ($1, $2, $3, $4, $5)', [workspace, revision, change, payload, createdAt]);
+          if (author || reviewRequired) await client.query(`
+            UPDATE codiwi_publish_review SET draft_revision = $2 WHERE workspace_id = $1
+            AND ($3 OR NOT EXISTS (
+              SELECT 1 FROM codiwi_workspace_policies WHERE workspace_id = $1 AND owner_id = $4
+              UNION ALL
+              SELECT 1 FROM codiwi_access_requests WHERE workspace_id = $1 AND requester_id = $4
+                AND status = 'approved' AND role = 'editor' AND publish_github IS TRUE
+            ))`, [workspace, revision, reviewRequired, author ?? null]);
           await client.query(`
             DELETE FROM codiwi_sync_revisions WHERE workspace_id = $1 AND revision IN (
               SELECT revision FROM (
@@ -1032,6 +1098,7 @@ export class CodiwiDatabase {
       ).get(workspace)!.revision);
       if (!existing) {
         db.prepare('INSERT INTO revisions VALUES (?, ?, ?, ?, ?)').run(workspace, revision, change, payload, createdAt);
+        if (reviewRequired) db.prepare('UPDATE publish_review SET draft_revision = ? WHERE workspace_id = ?').run(revision, workspace);
         db.prepare(`
           DELETE FROM revisions WHERE workspace_id = ? AND revision IN (
             SELECT revision FROM (

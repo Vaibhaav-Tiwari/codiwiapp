@@ -30,7 +30,9 @@ import { PresenceService } from './presence.service.js';
 import { FileLeaseService } from './file-lease.service.js';
 import { ActivityService } from './activity.service.js';
 
-export type WorkspaceAccessGuard = (workspaceId: string, developerId: string, accessKey?: string) => { allowed: boolean; reason?: string; role?: 'editor' | 'viewer' };
+export type WorkspaceAccessGuard = (workspaceId: string, developerId: string, accessKey?: string) => {
+  allowed: boolean; reason?: string; role?: 'editor' | 'viewer'; publishGithub?: boolean; isOwner?: boolean;
+};
 
 export class EventRouterService {
   private seenEventIds: Set<string> = new Set();
@@ -200,7 +202,12 @@ export class EventRouterService {
 
       case 'changeset:snapshot-end': {
         const role = session.developerId && this.accessGuard?.(event.workspaceId, session.developerId, session.accessKey);
-        if (role && role.allowed && role.role !== 'viewer') this.sendToTeammate(event.workspaceId, event.recipientId, rawData);
+        if (role && role.allowed && role.role !== 'viewer' && session.workspaceId === event.workspaceId) {
+          if (role.isOwner || !this.durableSync) this.sendToTeammate(event.workspaceId, event.recipientId, rawData);
+          else void this.durableSync.database.getPublishingState(event.workspaceId).then(state => {
+            if (!state.managed) this.sendToTeammate(event.workspaceId, event.recipientId, rawData);
+          }).catch(() => {});
+        }
         break;
       }
       case 'changeset:received':
@@ -805,7 +812,8 @@ export class EventRouterService {
           files: [], encryptedFiles: { iv, ciphertext, tag, algo, fingerprint },
         },
       });
-      const revision = await this.durableSync.database.storeSyncRevision(wsId, changeSet.changeSetId, payload);
+      const revision = await this.durableSync.database.storeSyncRevision(wsId, changeSet.changeSetId, payload,
+        changeSet.reviewBeforePublishing === true || !access || access.publishGithub !== true, session.developerId);
       if (session.workspaceId !== wsId) return;
       for (const peer of this.workspaceRegistry.getWorkspaceConnections(wsId)) {
         if (peer.socket.readyState !== 1) continue;
@@ -816,8 +824,13 @@ export class EventRouterService {
         else if (peer.sessionId !== session.sessionId) peer.socket.send(payload);
       }
     } else if (changeSet.snapshot && typeof changeSet.recipientId === 'string') {
+      if ((!access || !access.isOwner) && this.durableSync && (await this.durableSync.database.getPublishingState(wsId)).managed) return;
       this.sendToTeammate(wsId, changeSet.recipientId, rawData);
     } else {
+      if (this.durableSync && (await this.durableSync.database.getPublishingState(wsId)).managed) {
+        this.sendError(session, 'ERR_INVALID_CHANGESET', 'Use encrypted, durable sync for updates to this project.');
+        return;
+      }
       this.workspaceRegistry.broadcastToWorkspace(wsId, rawData, session.sessionId);
     }
 

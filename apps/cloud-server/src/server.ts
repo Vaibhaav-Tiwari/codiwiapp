@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import Fastify, { FastifyInstance } from 'fastify';
+import Fastify, { FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
 import { ServerConfig, loadServerConfig } from './config/index.js';
 import { ConnectionService } from './services/connection.service.js';
@@ -50,14 +50,14 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
 
   // In-memory ACL cache synchronized with database for zero-latency WebSocket gating
   const policyCache = new Map<string, WorkspacePolicyRecord>();
-  const approvedUsersCache = new Map<string, Map<string, { role: 'editor' | 'viewer'; keyHash?: string | null }>>();
-  function cacheApprovedRole(workspaceId: string, userId: string, role: 'editor' | 'viewer', keyHash?: string | null): void {
+  const approvedUsersCache = new Map<string, Map<string, { role: 'editor' | 'viewer'; keyHash?: string | null; publishGithub?: boolean }>>();
+  function cacheApprovedRole(workspaceId: string, userId: string, role: 'editor' | 'viewer', keyHash?: string | null, publishGithub?: boolean): void {
     let members = approvedUsersCache.get(workspaceId);
     if (!members) {
       members = new Map();
       approvedUsersCache.set(workspaceId, members);
     }
-    members.set(userId, { role, keyHash });
+    members.set(userId, { role, keyHash, publishGithub });
   }
 
   function keyHash(key: unknown): string | null {
@@ -88,7 +88,7 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
   app.addHook('onReady', async () => {
     const { policies, approvedPairs } = await database.getAllAclSnapshot();
     for (const policy of policies) policyCache.set(policy.workspaceId, policy);
-    for (const pair of approvedPairs) cacheApprovedRole(pair.workspaceId, pair.userId, pair.role, pair.memberKeyHash);
+    for (const pair of approvedPairs) cacheApprovedRole(pair.workspaceId, pair.userId, pair.role, pair.memberKeyHash, pair.publishGithub);
   });
 
   let syncPruneTimer: ReturnType<typeof setInterval> | undefined;
@@ -112,10 +112,10 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
       const policy = policyCache.get(workspaceId);
       const hash = keyHash(accessKey);
       if (policy?.ownerId === developerId && (!policy.ownerKeyHash || policy.ownerKeyHash === hash)) {
-        return { allowed: true, role: 'editor' };
+        return { allowed: true, role: 'editor', publishGithub: true, isOwner: true };
       }
       const member = approvedUsersCache.get(workspaceId)?.get(developerId);
-      if (member && (!policy?.ownerKeyHash || (hash && member.keyHash === hash))) return { allowed: true, role: member.role };
+      if (member && (!policy?.ownerKeyHash || (hash && member.keyHash === hash))) return { allowed: true, role: member.role, publishGithub: member.publishGithub === true };
       if ((!policy && !accessKey) || (policy && !policy.requireApproval && !policy.ownerKeyHash)) {
         return { allowed: true, role: policy?.defaultRole || 'editor' };
       }
@@ -826,7 +826,7 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
       return reply.code(403).send({ error: 'This account already requested access from another device.' });
     }
     if (request.status === 'approved') {
-      cacheApprovedRole(workspaceId, body.userId, request.role, request.memberKeyHash);
+      cacheApprovedRole(workspaceId, body.userId, request.role, request.memberKeyHash, request.publishGithub);
     } else if (request.status === 'pending') {
       workspaceRegistry.broadcastToWorkspace(
         workspaceId,
@@ -885,19 +885,72 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
       }
     }
     if (status.status === 'approved') {
-      cacheApprovedRole(workspaceId, query.userId, status.role === 'viewer' ? 'viewer' : 'editor', status.request?.memberKeyHash);
+      if (!req.headers['x-codiwi-publishing'] && (await database.getPublishingState(workspaceId)).managed) {
+        return reply.code(426).send({ error: 'Update Codiwi to use this project’s publishing permissions.' });
+      }
+      cacheApprovedRole(workspaceId, query.userId, status.role === 'viewer' ? 'viewer' : 'editor', status.request?.memberKeyHash, status.request?.publishGithub);
     }
     return reply.send({ success: true, ...status, request: status.request && publicRequest(status.request) });
   });
 
-  app.post('/api/workspaces/:workspaceId/access-requests/:requestId/decide', async (req, reply) => {
+  app.get('/api/workspaces/:workspaceId/members', async (req, reply) => {
+    const { workspaceId } = req.params as { workspaceId: string };
+    const { userId } = req.query as { userId?: string };
+    const policy = policyCache.get(workspaceId) ?? await database.getWorkspacePolicy(workspaceId);
+    const key = suppliedKeyHash(req.headers.authorization);
+    const member = userId ? approvedUsersCache.get(workspaceId)?.get(userId) : undefined;
+    if (!policy || !key || !(policy.ownerId === userId && policy.ownerKeyHash === key || member?.keyHash === key)) {
+      return reply.code(403).send({ error: 'Workspace membership could not be verified.' });
+    }
+    const requests = await database.listAccessRequests(workspaceId);
+    const ownerName = policy.ownerId?.startsWith('usr_gh_') ? policy.ownerId.slice(7) : 'Project leader';
+    return reply.send({ success: true, members: [
+      { requesterId: policy.ownerId, requesterName: ownerName, role: 'leader' },
+      ...requests.filter(request => request.status === 'approved').map(request => ({
+        requesterId: request.requesterId, requesterName: request.requesterName, requesterUsername: request.requesterUsername, role: request.role, publishGithub: request.publishGithub,
+      })),
+    ] });
+  });
+
+  app.get('/api/workspaces/:workspaceId/publishing', async (req, reply) => {
+    const { workspaceId } = req.params as { workspaceId: string };
+    const { userId } = req.query as { userId?: string };
+    const policy = await database.getWorkspacePolicy(workspaceId);
+    const key = suppliedKeyHash(req.headers.authorization);
+    const status = userId && key ? await database.getAccessStatusForUser(workspaceId, userId) : null;
+    const owner = Boolean(status?.status === 'owner' && policy?.ownerKeyHash && policy.ownerKeyHash === key);
+    const member = status?.status === 'approved' && status.request?.memberKeyHash === key;
+    if (!owner && !member) return reply.code(403).send({ error: 'Workspace access could not be verified.' });
+    const state = await database.getPublishingState(workspaceId);
+    const allowed = owner || (status?.role === 'editor' && (!state.managed || status.request?.publishGithub === true));
+    return reply.send({ ...state, allowed });
+  });
+
+  app.post('/api/workspaces/:workspaceId/publishing/reviewed', async (req, reply) => {
+    const { workspaceId } = req.params as { workspaceId: string };
+    const { ownerId, revision } = (req.body || {}) as { ownerId?: string; revision?: number };
+    if (!canManage(policyCache.get(workspaceId), ownerId, req.headers.authorization) || !suppliedKeyHash(req.headers.authorization)) {
+      return reply.code(403).send({ error: 'Only the project leader can approve publishing.' });
+    }
+    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= 0) {
+      return reply.code(400).send({ error: 'A valid workspace revision is required.' });
+    }
+    await database.confirmPublishingReview(workspaceId, revision);
+    return reply.send({ success: true });
+  });
+
+  async function decideWorkspaceAccess(req: FastifyRequest, reply: FastifyReply) {
     const { workspaceId, requestId } = req.params as { workspaceId: string; requestId: string };
     const body = (req.body || {}) as {
       decision?: 'approved' | 'rejected' | 'revoked';
       decidedBy?: string;
       role?: 'editor' | 'viewer';
+      publishGithub?: boolean;
     };
     const decision = body.decision;
+    if (req.routeOptions.url?.endsWith('/publishing-decision') && typeof body.publishGithub !== 'boolean') {
+      return reply.code(400).send({ error: 'A GitHub publishing permission is required.' });
+    }
     if (!decision || !['approved', 'rejected', 'revoked'].includes(decision)) {
       return reply.code(400).send({ error: 'decision must be approved, rejected, or revoked' });
     }
@@ -909,19 +962,32 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
     if (body.role !== undefined && body.role !== 'editor' && body.role !== 'viewer') {
       return reply.code(400).send({ error: 'Invalid teammate role.' });
     }
+    if (body.publishGithub !== undefined) {
+      if (typeof body.publishGithub !== 'boolean' || decision !== 'approved' || body.role !== 'editor') {
+        return reply.code(400).send({ error: 'Choose a publishing permission for an approved editor.' });
+      }
+      if (!policy?.ownerKeyHash || database.getBackendMode() === 'memory') {
+        return reply.code(409).send({ error: 'Publishing permissions require a secured workspace and durable relay storage.' });
+      }
+      if (!(await database.listAccessRequests(workspaceId)).some(request => request.id === requestId)) {
+        return reply.code(404).send({ error: 'Access request not found.' });
+      }
+      await database.enablePublishingControls(workspaceId);
+    }
     const updated = await database.decideAccessRequest(
       workspaceId,
       requestId,
       decision,
       body.decidedBy || 'team_leader',
-      body.role
+      body.role,
+      body.role === 'viewer' || decision !== 'approved' ? false : body.publishGithub
     );
     if (!updated) {
       return reply.code(404).send({ error: 'Access request not found' });
     }
 
     if (decision === 'approved') {
-      cacheApprovedRole(workspaceId, updated.requesterId, updated.role, updated.memberKeyHash);
+      cacheApprovedRole(workspaceId, updated.requesterId, updated.role, updated.memberKeyHash, updated.publishGithub);
     } else {
       approvedUsersCache.get(workspaceId)?.delete(updated.requesterId);
       workspaceRegistry.kickDeveloper(workspaceId, updated.requesterId, `Access ${decision} by team leader`);
@@ -937,6 +1003,7 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
         requesterId: updated.requesterId,
         decision,
         role: updated.role,
+        publishGithub: updated.publishGithub,
         timestamp: new Date().toISOString(),
       })
     );
@@ -949,7 +1016,9 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
     });
 
     return reply.send({ success: true, request: publicRequest(updated) });
-  });
+  }
+  app.post('/api/workspaces/:workspaceId/access-requests/:requestId/decide', decideWorkspaceAccess);
+  app.post('/api/workspaces/:workspaceId/access-requests/:requestId/publishing-decision', decideWorkspaceAccess);
 
   app.post('/api/analytics/event', async (req, reply) => {
     try {
