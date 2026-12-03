@@ -15,9 +15,21 @@ const appFilesDir = path.join(releaseDir, 'app-files');
 
 const args = process.argv.slice(2);
 const isMac = args.includes('--mac') || (!args.includes('--win') && process.platform === 'darwin');
+if (isMac && process.platform !== 'darwin') throw new Error('Build the macOS installer on a macOS runner.');
+if (!isMac && (process.platform !== 'win32' || process.arch !== 'x64')) throw new Error('Build the Windows installer with x64 Node.js on Windows.');
+const bundledConfig = JSON.parse(fs.readFileSync(path.join(desktopDir, 'codiwi.config.json'), 'utf8'));
+bundledConfig.updateManifestUrl = 'https://www.codiwi.com/releases/latest.json';
+if (process.env.CODIWI_RELEASE_URL) {
+  const url = new URL(process.env.CODIWI_RELEASE_URL);
+  if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
+    throw new Error('CODIWI_RELEASE_URL must be an HTTPS origin.');
+  }
+  bundledConfig.cloudApiUrl = url.origin;
+  bundledConfig.publicRelayUrl = `wss://${url.host}/ws`;
+}
 
 console.log('----------------------------------------------------');
-console.log(`⚡ CodeSync Desktop Packaging & Release System (${isMac ? 'macOS Universal .app/.dmg' : 'Windows PE x64'})`);
+console.log(`⚡ Codiwi Desktop Packaging (${isMac ? `macOS ${process.arch} .app/.dmg` : 'Windows PE x64'})`);
 console.log('----------------------------------------------------');
 
 // 1. Verify build files exist
@@ -59,7 +71,7 @@ if (fs.existsSync(path.join(desktopDir, 'resources'))) {
   copyDirSync(path.join(desktopDir, 'resources'), path.join(appFilesDir, 'resources'));
 }
 fs.copyFileSync(path.join(desktopDir, 'package.json'), path.join(appFilesDir, 'package.json'));
-fs.copyFileSync(path.join(desktopDir, 'codiwi.config.json'), path.join(appFilesDir, 'codiwi.config.json'));
+fs.writeFileSync(path.join(appFilesDir, 'codiwi.config.json'), JSON.stringify(bundledConfig, null, 2) + '\n');
 console.log('✓ Bundled compiled application javascript payload & manifests.');
 
 // Copy workspace modules
@@ -147,11 +159,10 @@ if (isMac) {
   fs.mkdirSync(macResDir, { recursive: true });
   copyDirSync(appFilesDir, macPayloadDir, true);
 
-  if (process.platform === 'darwin') {
-    const macNodeDest = path.join(macOsDir, 'node');
-    fs.copyFileSync(process.execPath, macNodeDest);
-    fs.chmodSync(macNodeDest, 0o755);
-  }
+  const macNodeDest = path.join(macOsDir, 'node');
+  fs.copyFileSync(process.execPath, macNodeDest);
+  fs.chmodSync(macNodeDest, 0o755);
+  execFileSync(macNodeDest, ['--version']);
 
   const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -185,10 +196,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_ROOT="$DIR/../Resources/app"
 NODE_BIN="$DIR/node"
 if [ ! -x "$NODE_BIN" ]; then
-  NODE_BIN="$(command -v node || true)"
-fi
-if [ -z "$NODE_BIN" ]; then
-  osascript -e 'display alert "Codiwi" message "Node.js runtime not found inside Codiwi.app." as critical'
+  osascript -e 'display alert "Codiwi" message "Codiwi is missing a required file. Download and reinstall it from codiwi.com." as critical'
   exit 1
 fi
 exec "$NODE_BIN" "$APP_ROOT/dist/src/bin/desktop.js" --open "$@"
@@ -197,28 +205,17 @@ exec "$NODE_BIN" "$APP_ROOT/dist/src/bin/desktop.js" --open "$@"
   fs.writeFileSync(launcherPath, launcherScript, { encoding: 'utf-8', mode: 0o755 });
   console.log(`✓ Built macOS .app bundle: ${macAppDir}`);
 
-  const dmgPath = path.join(releaseDir, 'Codiwi.dmg');
-  if (process.platform === 'darwin') {
-    const stagingDir = path.join(releaseDir, 'dmg-staging');
-    fs.mkdirSync(stagingDir, { recursive: true });
-    execFileSync('cp', ['-R', macAppDir, path.join(stagingDir, 'Codiwi.app')]);
-    execFileSync('ln', ['-s', '/Applications', path.join(stagingDir, 'Applications')]);
-    execFileSync('hdiutil', ['create', '-volname', 'Codiwi', '-srcfolder', stagingDir, '-ov', '-format', 'UDZO', dmgPath]);
-    fs.rmSync(stagingDir, { recursive: true, force: true });
-    console.log(`✓ Generated macOS disk image: ${dmgPath}`);
-  } else {
-    console.log('ℹ Non-macOS host detected: skipped hdiutil .dmg compression (GitHub Actions macos-latest generates Codiwi.dmg automatically).');
-  }
-
-  console.log('\n[CHECKSUMS GENERATION]');
-  const macChecksums = [];
-  if (fs.existsSync(dmgPath)) {
-    const hashSum = crypto.createHash('sha256').update(fs.readFileSync(dmgPath)).digest('hex');
-    macChecksums.push(`${hashSum}  Codiwi.dmg`);
-    console.log(`  SHA256 (Codiwi.dmg) = ${hashSum}`);
-  }
-  const checksumPath = path.join(releaseDir, 'SHA256SUMS.txt');
-  fs.writeFileSync(checksumPath, macChecksums.join('\n') + (macChecksums.length ? '\n' : ''), 'utf-8');
+  const dmgName = `Codiwi-mac-${process.arch}.dmg`;
+  const dmgPath = path.join(releaseDir, dmgName);
+  const stagingDir = path.join(releaseDir, 'dmg-staging');
+  fs.mkdirSync(stagingDir, { recursive: true });
+  execFileSync('cp', ['-R', macAppDir, path.join(stagingDir, 'Codiwi.app')]);
+  execFileSync('ln', ['-s', '/Applications', path.join(stagingDir, 'Applications')]);
+  execFileSync('hdiutil', ['create', '-volname', 'Codiwi', '-srcfolder', stagingDir, '-ov', '-format', 'UDZO', dmgPath]);
+  fs.rmSync(stagingDir, { recursive: true, force: true });
+  const hashSum = crypto.createHash('sha256').update(fs.readFileSync(dmgPath)).digest('hex');
+  fs.writeFileSync(path.join(releaseDir, 'SHA256SUMS.txt'), `${hashSum}  ${dmgName}\n`, 'utf-8');
+  console.log(`✓ Generated macOS disk image: ${dmgPath}`);
 } else {
   // Copy WebView2 assemblies to app-files and release directory
   const webview2LibDir = path.join(desktopDir, 'lib', 'webview2');

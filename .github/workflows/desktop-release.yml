@@ -6,13 +6,20 @@ on:
     tags:
       - 'v*.*.*'
 
+permissions:
+  contents: read
+
+env:
+  CODIWI_RELEASE_URL: https://codiwiapp.onrender.com
+
 jobs:
   build-test-and-package:
     name: Build, Test & Package Desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-15, macos-15-intel]
 
     steps:
       - name: Checkout Codiwi Repository
@@ -39,19 +46,45 @@ jobs:
         run: pnpm typecheck
 
       - name: Package Codiwi Desktop (Windows)
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         run: pnpm desktop:package:win
 
       - name: Package Codiwi Desktop (macOS)
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: pnpm desktop:package:mac
+
+      - name: Verify the macOS disk image and start the bundled app server
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          dmg=$(find apps/desktop/release -maxdepth 1 -name 'Codiwi-mac-*.dmg')
+          hdiutil verify "$dmg"
+          temp_dir=$(mktemp -d)
+          mount_dir="$temp_dir/mount"
+          mkdir -p "$mount_dir" "$temp_dir/home"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
+          cleanup() {
+            if [ -n "${app_pid:-}" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; fi
+            cd "$temp_dir"
+            hdiutil detach "$mount_dir"
+          }
+          trap cleanup EXIT
+          app="$mount_dir/Codiwi.app/Contents"
+          plutil -lint "$app/Info.plist"
+          cd "$app/Resources/app"
+          PATH=/usr/bin:/bin HOME="$temp_dir/home" CODIWI_DESKTOP_PORT=7995 CODIWI_CLOUD_PORT=0 \
+            "$app/MacOS/node" dist/src/bin/desktop.js > "$temp_dir/app.log" 2>&1 &
+          app_pid=$!
+          status=$(curl --silent --show-error --fail --retry 15 --retry-connrefused --retry-delay 1 'http://127.0.0.1:7995/api/status?light=1') || { cat "$temp_dir/app.log"; exit 1; }
+          grep -q '"step":' <<< "$status"
+          echo 'Packaged Codiwi served its desktop API with only system commands on PATH.'
 
       - name: Upload Desktop Installer Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: codiwi-desktop-${{ matrix.os }}
+          if-no-files-found: error
           path: |
             apps/desktop/release/Codiwi-Setup.exe
-            apps/desktop/release/Codiwi.exe
-            apps/desktop/release/Codiwi.dmg
+            apps/desktop/release/Codiwi-mac-*.dmg
             apps/desktop/release/SHA256SUMS.txt

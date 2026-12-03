@@ -116,13 +116,8 @@ static class CodeSyncApp {
                 }
             }
 
-            if (!File.Exists(nodeExe)) {
-                string appFilesNode = Path.Combine(baseDir, "app-files", "node.exe");
-                nodeExe = File.Exists(appFilesNode) ? appFilesNode : "node";
-            }
-
-            if (!File.Exists(scriptPath)) {
-                MessageBox.Show("Error: Codiwi Desktop payload missing at:\n" + scriptPath, "Codiwi Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!File.Exists(nodeExe) || !File.Exists(scriptPath)) {
+                MessageBox.Show("Codiwi is missing a required file. Download and reinstall it from codiwi.com.", "Codiwi", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 

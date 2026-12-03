@@ -10,6 +10,7 @@ import { DaemonManagerService } from '../services/daemon-manager.js';
 import { DesktopPairingService } from '../services/desktop-pairing.js';
 import { ProjectAuthorizationService, ConnectedProjectRecord } from '../services/project-auth.js';
 import { DesktopStatusManager } from '../services/desktop-status.js';
+import { DesktopUpdates } from '../services/desktop-updates.js';
 import { GitWorktreeService } from '@codesync/git-worktree';
 import { GitHubBackupService } from '../services/github-backup.js';
 import { GitHubAuthService, GitHubUser, GitHubRepo } from '../services/github-auth.js';
@@ -174,6 +175,7 @@ export class DesktopServer {
   private githubBackup = new GitHubBackupService();
   public githubAuthService: GitHubAuthService;
   private readonly settingsPath: string;
+  private readonly updates?: DesktopUpdates;
   private deviceSecret?: Buffer;
   private readonly bundledRelayUrl: string | null;
   private readonly cloudApiUrl: string | null;
@@ -280,6 +282,12 @@ export class DesktopServer {
     const settings = readConfig(this.settingsPath);
     const configDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
     const bundled = readConfig(path.join(configDir, 'codiwi.config.json'));
+    const installedVersion = readConfig(path.join(configDir, 'package.json')).version;
+    if (typeof installedVersion === 'string' && typeof bundled.updateManifestUrl === 'string') {
+      this.updates = new DesktopUpdates(bundled.updateManifestUrl, installedVersion,
+        path.join(this.platform.getConfigDir(), 'last-update-notified'),
+        version => this.platform.sendNativeNotification('Codiwi update available', `Download Codiwi ${version} from codiwi.com.`));
+    }
     const local = readConfig(path.join(this.platform.getConfigDir(), 'codiwi.config.json'));
     this.bundledRelayUrl = normalizeRelayUrl(local.publicRelayUrl) || normalizeRelayUrl(bundled.publicRelayUrl);
     this.cloudApiUrl = process.env.CODIWI_API_URL
@@ -1004,6 +1012,7 @@ export class DesktopServer {
 
     // Start daemon & cloud relay backend services asynchronously in the background
     this.backgroundStartPromise = this.startBackgroundServices();
+    this.updates?.start();
   }
 
   private async startBackgroundServices(): Promise<void> {
@@ -1053,6 +1062,7 @@ export class DesktopServer {
 
   public async stop(): Promise<void> {
     if (!this.server) return;
+    this.updates?.stop();
     await this.backgroundStartPromise;
     this.readyForJoins = false;
     this.scheduleJoinCheck();
@@ -1298,6 +1308,7 @@ export class DesktopServer {
       const pendingLocalCount = Array.from(this.localAccessRequests.values()).filter((r) => r.status === 'pending').length;
       this.sendJson(res, 200, {
         step: this.currentStep,
+        update: this.updates?.available,
         user: this.userSession,
         project: this.connectedProject,
         projects: this.accountProjects(),
@@ -3739,10 +3750,19 @@ export class DesktopServer {
     .command-palette { background: #ffffff !important; border: 1px solid #e5e7eb !important; box-shadow: 0 24px 48px -12px rgba(15, 23, 42, 0.18) !important; }
 
     /* UTILITY */
+    .update-notice { position:fixed; right:20px; bottom:20px; z-index:99998; display:flex; align-items:center; gap:10px;
+      max-width:calc(100vw - 40px); padding:10px 12px; border:1px solid #d4d4d8; border-radius:10px;
+      background:#fff; color:#18181b; font-size:13px; box-shadow:0 8px 32px #18181b20; }
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
+
+  <div id="desktopUpdate" class="update-notice hidden">
+    <span id="desktopUpdateTitle" role="status" aria-live="polite"></span>
+    <a id="desktopUpdateLink" class="btn btn-sm" onclick="openExternalSafe(this.href); return false;">Download update</a>
+    <button type="button" class="btn btn-secondary btn-sm" onclick="dismissDesktopUpdate()">Later</button>
+  </div>
 
   <div class="app-viewport">
 
@@ -5409,6 +5429,7 @@ export class DesktopServer {
       fetch('/api/status?light=1')
         .then(function(res) { return res.json(); })
         .then(function(data) {
+          showDesktopUpdate(data.update);
           if (data.githubUser) {
             currentGithubUser = data.githubUser;
             updateGithubUI(data.githubUser);
@@ -7637,6 +7658,28 @@ export class DesktopServer {
     var statusRefreshTimer;
     var refreshingStatus = false;
 
+    var dismissedUpdateVersion;
+
+    function showDesktopUpdate(update) {
+      var notice = document.getElementById('desktopUpdate');
+      if (!update || update.version === dismissedUpdateVersion) {
+        notice.classList.add('hidden');
+        return;
+      }
+      var label = 'Codiwi ' + update.version + ' is available';
+      var title = document.getElementById('desktopUpdateTitle');
+      if (title.textContent !== label) title.textContent = label;
+      notice.dataset.version = update.version;
+      document.getElementById('desktopUpdateLink').href = update.url;
+      notice.classList.remove('hidden');
+    }
+
+    function dismissDesktopUpdate() {
+      var notice = document.getElementById('desktopUpdate');
+      dismissedUpdateVersion = notice.dataset.version;
+      notice.classList.add('hidden');
+    }
+
     function refreshVisibleStatus() {
       if (statusRefreshTimer) clearTimeout(statusRefreshTimer);
       if (desktopWindowHidden || document.hidden || refreshingStatus) return;
@@ -7644,6 +7687,7 @@ export class DesktopServer {
       var account = currentUser;
       fetch('/api/status?light=1').then(function(r) { return r.json(); })
         .then(function(d) {
+          showDesktopUpdate(d.update);
           if (account !== currentUser) return;
           if (d.pendingDeepLink && currentUser) handlePendingDeepLink(d.pendingDeepLink);
           if (!currentUser) return;
