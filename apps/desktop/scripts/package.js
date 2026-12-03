@@ -182,7 +182,7 @@ if (isMac) {
     <dict>
       <key>CFBundleURLName</key><string>com.codiwi.protocol</string>
       <key>CFBundleURLSchemes</key>
-      <array><string>codiwi</string></array>
+      <array><string>codiwi</string><string>codesync</string></array>
     </dict>
   </array>
 </dict>
@@ -190,19 +190,10 @@ if (isMac) {
 `;
   fs.writeFileSync(path.join(contentsDir, 'Info.plist'), infoPlist, 'utf-8');
 
-  const launcherScript = `#!/bin/bash
-set -e
-DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_ROOT="$DIR/../Resources/app"
-NODE_BIN="$DIR/node"
-if [ ! -x "$NODE_BIN" ]; then
-  osascript -e 'display alert "Codiwi" message "Codiwi is missing a required file. Download and reinstall it from codiwi.com." as critical'
-  exit 1
-fi
-exec "$NODE_BIN" "$APP_ROOT/dist/src/bin/desktop.js" --open "$@"
-`;
   const launcherPath = path.join(macOsDir, 'Codiwi');
-  fs.writeFileSync(launcherPath, launcherScript, { encoding: 'utf-8', mode: 0o755 });
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+  execFileSync('xcrun', ['swiftc', '-target', `${arch}-apple-macosx12.0`, '-o', launcherPath,
+    path.join(desktopDir, 'scripts', 'src', 'CodiwiMac.swift')], { stdio: 'inherit' });
   console.log(`✓ Built macOS .app bundle: ${macAppDir}`);
 
   const dmgName = `Codiwi-mac-${process.arch}.dmg`;

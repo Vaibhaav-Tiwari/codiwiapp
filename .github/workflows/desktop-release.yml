@@ -72,6 +72,7 @@ jobs:
           mkdir -p "$mount_dir" "$temp_dir/home"
           retry hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
           cleanup() {
+            if [ -n "${launcher_pid:-}" ]; then kill "$launcher_pid" 2>/dev/null || true; wait "$launcher_pid" || true; fi
             if [ -n "${app_pid:-}" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; fi
             cd "$temp_dir"
             hdiutil detach "$mount_dir"
@@ -86,6 +87,14 @@ jobs:
           status=$(curl --silent --show-error --fail --retry 15 --retry-connrefused --retry-delay 1 'http://127.0.0.1:7995/api/status?light=1') || { cat "$temp_dir/app.log"; exit 1; }
           grep -q '"step":' <<< "$status"
           echo 'Packaged Codiwi served its desktop API with only system commands on PATH.'
+          mkdir -p "$temp_dir/launcher-config"
+          PATH=/usr/bin:/bin CODESYNC_CONFIG_DIR="$temp_dir/launcher-config" CODIWI_CLOUD_PORT=0 \
+            "$app/MacOS/Codiwi" > "$temp_dir/launcher.log" 2>&1 &
+          launcher_pid=$!
+          retry grep -q 'Codiwi listening on http://127.0.0.1:' "$temp_dir/launcher.log" || { cat "$temp_dir/launcher.log"; exit 1; }
+          launch_url=$(sed -n 's/^Codiwi listening on //p' "$temp_dir/launcher.log")
+          curl --silent --show-error --fail "$launch_url/api/status?light=1" | grep -q '"step":'
+          echo 'The native launcher started its own Codiwi process and exposed the desktop UI.'
 
       - name: Upload Desktop Installer Artifacts
         uses: actions/upload-artifact@v4
