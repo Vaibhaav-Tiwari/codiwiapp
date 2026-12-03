@@ -1,0 +1,33 @@
+{
+  "name": "codesync",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev --parallel",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "clean": "turbo run clean",
+    "desktop:dev": "pnpm --filter @codesync/desktop dev",
+    "desktop:start": "pnpm --filter @codesync/desktop desktop:start",
+    "desktop:test": "pnpm --filter @codesync/desktop test",
+    "desktop:build": "pnpm --filter @codesync/desktop build",
+    "desktop:package": "pnpm --filter @codesync/desktop package",
+    "desktop:package:win": "pnpm --filter @codesync/desktop package:win",
+    "desktop:package:mac": "pnpm --filter @codesync/desktop package:mac"
+  },
+  "devDependencies": {
+    "rimraf": "^6.0.1",
+    "turbo": "^2.4.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.16",
+    "@neon/env": "^2.1.19"
+  }
+}

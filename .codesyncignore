@@ -1,0 +1,10 @@
+# Files and directories ignored by CodeSync Realtime FS Watcher
+node_modules/
+.git/
+.next/
+dist/
+build/
+.codesync/
+*.log
+*.tmp
+*.swp

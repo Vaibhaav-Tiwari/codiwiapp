@@ -1,0 +1,66 @@
+name: CodeSync Continuous Integration
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-verify:
+    name: CI Matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node-version: ['22.x']
+
+    steps:
+      - name: Checkout CodeSync Repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9.15.0
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'pnpm'
+
+      - name: Install Monorepo Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build UI Design System & Packages
+        run: pnpm build
+
+      - name: Run Typecheck Across All Workspaces
+        run: pnpm typecheck
+
+      - name: Run Unit & Integration Test Suites
+        run: pnpm test
+
+      - name: Package Desktop Release Binaries (Windows only)
+        if: matrix.os == 'windows-latest'
+        run: pnpm desktop:package:win
+
+      - name: Run Step 22 End-to-End Empirical Verification
+        if: matrix.os == 'windows-latest'
+        run: node scratch/verify-step22-end-to-end.js
+
+      - name: Upload Release Artifacts & Checksums
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codesync-windows-release-v1.2.0
+          path: |
+            apps/desktop/release/CodeSync-Setup.exe
+            apps/desktop/release/CodeSync.exe
+            apps/desktop/release/SHA256SUMS.txt

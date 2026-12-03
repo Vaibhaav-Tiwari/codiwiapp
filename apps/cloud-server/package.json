@@ -1,0 +1,33 @@
+{
+  "name": "@codesync/cloud-server",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "bin": {
+    "codesync-cloud-server": "./dist/src/bin/server.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsc --watch",
+    "start": "node dist/src/bin/server.js",
+    "test": "node --test dist/tests/**/*.test.js",
+    "clean": "rimraf dist"
+  },
+  "dependencies": {
+    "@codesync/crdt-engine": "workspace:*",
+    "@codesync/database": "workspace:*",
+    "@codesync/project-context": "workspace:*",
+    "@codesync/protocol": "workspace:*",
+    "@fastify/websocket": "^11.0.1",
+    "fastify": "^5.2.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.14",
+    "rimraf": "^6.0.1",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: codiwi-cloud-relay
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: virginia
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_UNPOOLED
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_REDIRECT_URI
+        sync: false
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: WIN_DOWNLOAD_URL
+        value: https://github.com/hiteshkasalya/codiwiapp/releases/latest/download/Codiwi-Setup.exe
+      - key: MAC_DOWNLOAD_URL
+        value: https://github.com/hiteshkasalya/codiwiapp/releases/latest/download/Codiwi.dmg

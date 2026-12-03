@@ -1,0 +1,22 @@
+{
+  "name": "@codesync/crdt-engine",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/tests/**/*.test.js",
+    "clean": "rimraf dist"
+  },
+  "dependencies": {
+    "@codesync/protocol": "workspace:*",
+    "yjs": "^13.6.23"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "rimraf": "^6.0.1",
+    "typescript": "^5.7.0"
+  }
+}

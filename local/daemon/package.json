@@ -1,0 +1,36 @@
+{
+  "name": "@codesync/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/src/index.js",
+  "bin": {
+    "codesync-daemon": "./dist/src/bin/daemon.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsc --watch",
+    "start": "node dist/src/bin/daemon.js",
+    "test": "node --test dist/tests/**/*.test.js",
+    "clean": "rimraf dist"
+  },
+  "dependencies": {
+    "@codesync/adapter-sdk": "workspace:*",
+    "@codesync/crdt-engine": "workspace:*",
+    "@codesync/git-worktree": "workspace:*",
+    "@codesync/protocol": "workspace:*",
+    "chokidar": "^4.0.3",
+    "ignore": "^7.0.3",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@codesync/adapter-antigravity": "workspace:*",
+    "@codesync/cloud-server": "workspace:*",
+    "@codesync/platform": "workspace:*",
+    "@codesync/project-context": "workspace:*",
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.14",
+    "rimraf": "^6.0.1",
+    "typescript": "^5.7.0"
+  }
+}

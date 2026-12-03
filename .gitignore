@@ -1,0 +1,35 @@
+# Dependencies
+node_modules
+.pnpm-store
+
+# Builds
+dist
+.next
+out
+*.tsbuildinfo
+.turbo/
+**/release/
+/apps/desktop/scratch/
+/scratch/*
+!/scratch/verify-step22-end-to-end.js
+/docs/*.docx
+
+# Worktrees & CodeSync Local Data
+.codesync/worktrees/
+.codesync/cache/
+*.log
+
+# Environment & Credentials
+.env
+.env.local
+.env.development.local
+.env.production.local
+*.pem
+*.key
+
+# IDE
+.vscode/
+.idea/
+.ds_store
+Thumbs.db
+.neon

@@ -1,0 +1,38 @@
+{
+  "name": "@codesync/desktop",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "bin": {
+    "codesync-desktop": "./dist/src/bin/desktop.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsc --watch",
+    "start": "node dist/src/bin/desktop.js",
+    "desktop:start": "tsc && node dist/src/bin/desktop.js --open",
+    "test": "node --test dist/tests/**/*.test.js",
+    "clean": "rimraf dist",
+    "package": "node scripts/package.js",
+    "package:win": "node scripts/package.js --win",
+    "package:mac": "node scripts/package.js --mac"
+  },
+  "dependencies": {
+    "@codesync/adapter-sdk": "workspace:*",
+    "@codesync/cloud-server": "workspace:*",
+    "@codesync/crdt-engine": "workspace:*",
+    "@codesync/daemon": "workspace:*",
+    "@codesync/git-worktree": "workspace:*",
+    "@codesync/platform": "workspace:*",
+    "@codesync/protocol": "workspace:*",
+    "@codesync/ui": "workspace:*",
+    "ignore": "^7.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "rimraf": "^6.0.1",
+    "typescript": "^5.7.0"
+  }
+}

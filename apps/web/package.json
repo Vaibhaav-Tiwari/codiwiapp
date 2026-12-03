@@ -1,0 +1,25 @@
+{
+  "name": "@codesync/web",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/tests/**/*.test.js",
+    "clean": "rimraf dist"
+  },
+  "dependencies": {
+    "@codesync/project-context": "workspace:*",
+    "@codesync/protocol": "workspace:*",
+    "@codesync/task-coordination": "workspace:*"
+  },
+  "devDependencies": {
+    "@codesync/cloud-server": "workspace:*",
+    "@codesync/daemon": "workspace:*",
+    "@types/node": "^22.10.0",
+    "rimraf": "^6.0.1",
+    "typescript": "^5.7.0"
+  }
+}
