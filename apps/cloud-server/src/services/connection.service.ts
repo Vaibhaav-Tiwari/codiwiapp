@@ -11,6 +11,7 @@ export interface ConnectionSession {
   replayInProgress?: boolean;
   providerId?: ProviderId;
   connectedAt: string;
+  waitingForPong?: boolean;
 }
 
 export class ConnectionService {
@@ -22,7 +23,9 @@ export class ConnectionService {
       sessionId,
       socket,
       connectedAt: new Date().toISOString(),
+      waitingForPong: false,
     };
+    socket.on('pong', () => { session.waitingForPong = false; });
     this.connections.set(sessionId, session);
     return session;
   }
@@ -41,5 +44,26 @@ export class ConnectionService {
 
   public clearAll(): void {
     this.connections.clear();
+  }
+
+  public connectedUserIds(isAuthorized: (session: ConnectionSession) => boolean): Set<string> {
+    const users = new Set<string>();
+    for (const session of this.connections.values()) {
+      if (session.developerId && session.workspaceId && session.socket.readyState === 1 && isAuthorized(session)) {
+        users.add(session.developerId);
+      }
+    }
+    return users;
+  }
+
+  public checkConnections(): void {
+    for (const session of this.connections.values()) {
+      if (session.socket.readyState !== 1) continue;
+      if (session.waitingForPong) session.socket.terminate();
+      else {
+        session.waitingForPong = true;
+        session.socket.ping();
+      }
+    }
   }
 }

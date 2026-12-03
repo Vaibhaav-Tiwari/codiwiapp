@@ -126,6 +126,12 @@ export interface AnalyticsSummary {
   }>;
 }
 
+export interface DailyActivityTotal {
+  date: string;
+  activeUsers: number;
+  newAccounts: number;
+}
+
 interface LocalDbSnapshot {
   users: UserRecord[];
   invites: CloudInviteRecord[];
@@ -168,6 +174,9 @@ export class CodiwiDatabase {
   private accessRequests = new Map<string, AccessRequestRecord>();
   private events: AnalyticsEventRecord[] = [];
   private downloads: DownloadRecord[] = [];
+  private readonly analyticsSessions = new Map<string, number>();
+  private readonly dailyWorkspaceActivity = new Map<string, Set<string>>();
+  private dailyActivityPrunedFor = '';
 
   constructor(private options: CodiwiDatabaseOptions = {}) {
     if (options.connectionString) {
@@ -256,6 +265,21 @@ export class CodiwiDatabase {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         CREATE INDEX IF NOT EXISTS idx_codiwi_events_name_time ON codiwi_analytics_events(event_name, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS codiwi_analytics_credentials (
+          name TEXT PRIMARY KEY,
+          verifier TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS codiwi_analytics_sessions (
+          token_hash TEXT PRIMARY KEY,
+          expires_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_codiwi_analytics_session_expiry ON codiwi_analytics_sessions(expires_at);
+        CREATE TABLE IF NOT EXISTS codiwi_daily_workspace_activity (
+          activity_date DATE NOT NULL,
+          user_id TEXT NOT NULL,
+          PRIMARY KEY (activity_date, user_id)
+        );
 
         CREATE TABLE IF NOT EXISTS codiwi_downloads (
           id TEXT PRIMARY KEY,
@@ -557,7 +581,123 @@ export class CodiwiDatabase {
     return record;
   }
 
-  public async getAnalyticsSummary(): Promise<AnalyticsSummary> {
+  public async getAnalyticsCredential(): Promise<string | null> {
+    await this.init();
+    if (!this.pool) return null;
+    const result = await this.pool.query("SELECT verifier FROM codiwi_analytics_credentials WHERE name = 'admin'");
+    return result.rows[0]?.verifier ?? null;
+  }
+
+  public async provisionAnalyticsCredential(verifier: string): Promise<boolean> {
+    await this.init();
+    if (!/^[0-9a-f]{64}$/.test(verifier)) throw new Error('Invalid analytics credential verifier.');
+    if (!this.pool) return false;
+    const result = await this.pool.query(
+      "INSERT INTO codiwi_analytics_credentials (name, verifier) VALUES ('admin', $1) ON CONFLICT DO NOTHING", [verifier],
+    );
+    return result.rowCount === 1;
+  }
+
+  public async createAnalyticsSession(tokenHash: string, expiresAt: number): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.query('DELETE FROM codiwi_analytics_sessions WHERE expires_at <= NOW()');
+      await this.pool.query('INSERT INTO codiwi_analytics_sessions (token_hash, expires_at) VALUES ($1, $2)',
+        [tokenHash, new Date(expiresAt)]);
+    } else {
+      for (const [hash, expiration] of this.analyticsSessions) {
+        if (expiration <= Date.now()) this.analyticsSessions.delete(hash);
+      }
+      this.analyticsSessions.set(tokenHash, expiresAt);
+    }
+  }
+
+  public async getAnalyticsSessionExpiry(tokenHash: string): Promise<number | null> {
+    await this.init();
+    if (this.pool) {
+      const result = await this.pool.query(
+        'SELECT expires_at FROM codiwi_analytics_sessions WHERE token_hash = $1 AND expires_at > NOW()', [tokenHash],
+      );
+      return result.rows[0] ? new Date(result.rows[0].expires_at).getTime() : null;
+    }
+    const expiry = this.analyticsSessions.get(tokenHash);
+    if (!expiry || expiry <= Date.now()) {
+      this.analyticsSessions.delete(tokenHash);
+      return null;
+    }
+    return expiry;
+  }
+
+  public async removeAnalyticsSession(tokenHash: string): Promise<void> {
+    await this.init();
+    if (this.pool) await this.pool.query('DELETE FROM codiwi_analytics_sessions WHERE token_hash = $1', [tokenHash]);
+    else this.analyticsSessions.delete(tokenHash);
+  }
+
+  public async recordDailyWorkspaceActivity(date: string, users: string[]): Promise<void> {
+    if (!users.length) return;
+    await this.init();
+    if (this.pool) {
+      await this.pool.query(`INSERT INTO codiwi_daily_workspace_activity (activity_date, user_id)
+        SELECT $1::date, unnest($2::text[]) ON CONFLICT DO NOTHING`, [date, users]);
+      if (this.dailyActivityPrunedFor !== date) {
+        await this.pool.query('DELETE FROM codiwi_daily_workspace_activity WHERE activity_date < $1::date - 89', [date]);
+        this.dailyActivityPrunedFor = date;
+      }
+    } else {
+      const active = this.dailyWorkspaceActivity.get(date) ?? new Set<string>();
+      for (const user of users) active.add(user);
+      this.dailyWorkspaceActivity.set(date, active);
+    }
+  }
+
+  public async getDailyActivity(date: string, timeZone: string, days = 14): Promise<DailyActivityTotal[]> {
+    await this.init();
+    if (this.pool) {
+      const { rows } = await this.pool.query(`
+        WITH dates AS (
+          SELECT $1::date - generate_series(0, $2::int - 1) AS day
+        ), activity AS (
+          SELECT activity_date AS day, user_id FROM codiwi_daily_workspace_activity
+            WHERE activity_date >= $1::date - ($2::int - 1)
+          UNION
+          SELECT (e.created_at AT TIME ZONE $3)::date, e.user_id FROM codiwi_analytics_events e
+            JOIN codiwi_users u ON u.user_id = e.user_id
+            WHERE e.event_name IN ('app_launch', 'github_oauth_login')
+              AND e.created_at >= (($1::date - ($2::int - 1))::timestamp AT TIME ZONE $3)
+        ), active_counts AS (
+          SELECT day, count(*)::int AS total FROM activity GROUP BY day
+        ), signups AS (
+          SELECT (created_at AT TIME ZONE $3)::date AS day, count(*)::int AS total FROM codiwi_users
+            WHERE created_at >= (($1::date - ($2::int - 1))::timestamp AT TIME ZONE $3) GROUP BY day
+        )
+        SELECT to_char(dates.day, 'YYYY-MM-DD') AS date, COALESCE(a.total, 0) AS active, COALESCE(s.total, 0) AS new_accounts
+        FROM dates LEFT JOIN active_counts a ON a.day = dates.day LEFT JOIN signups s ON s.day = dates.day
+        ORDER BY dates.day`, [date, days, timeZone]);
+      return rows.map(row => ({ date: row.date, activeUsers: Number(row.active), newAccounts: Number(row.new_accounts) }));
+    }
+    const localDay = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const active = new Map<string, Set<string>>();
+    for (const [day, users] of this.dailyWorkspaceActivity) active.set(day, new Set(users));
+    for (const event of this.events) {
+      if (!event.userId || !this.users.has(event.userId) || !['app_launch', 'github_oauth_login'].includes(event.eventName)) continue;
+      const day = localDay.format(new Date(event.createdAt));
+      const users = active.get(day) ?? new Set<string>();
+      users.add(event.userId);
+      active.set(day, users);
+    }
+    const newAccounts = new Map<string, number>();
+    for (const user of this.users.values()) {
+      const day = localDay.format(new Date(user.createdAt));
+      newAccounts.set(day, (newAccounts.get(day) ?? 0) + 1);
+    }
+    return Array.from({ length: days }, (_, offset) => {
+      const day = new Date(Date.parse(date) - (days - 1 - offset) * 86400000).toISOString().slice(0, 10);
+      return { date: day, activeUsers: active.get(day)?.size ?? 0, newAccounts: newAccounts.get(day) ?? 0 };
+    });
+  }
+
+  public async getAnalyticsSummary(includeRecentUsers = true): Promise<AnalyticsSummary> {
     await this.init();
     const now = Date.now();
     const dayAgo = new Date(now - 24 * 60 * 60 * 1000).toISOString();
@@ -567,19 +707,25 @@ export class CodiwiDatabase {
     if (this.pool) {
       const [uRes, dRes, iRes, e24Res, e7Res, recentRes] = await Promise.all([
         this.pool.query(
-          `SELECT
+          `WITH workspace_activity AS (
+            SELECT user_id, max(activity_date)::timestamp AT TIME ZONE 'Asia/Kolkata' AS last_seen
+            FROM codiwi_daily_workspace_activity WHERE activity_date >= ($3::timestamptz AT TIME ZONE 'Asia/Kolkata')::date
+            GROUP BY user_id
+           )
+           SELECT
             COUNT(*)::int AS total,
-            COUNT(*) FILTER (WHERE last_active_at >= $1::timestamptz)::int AS dau,
-            COUNT(*) FILTER (WHERE last_active_at >= $2::timestamptz)::int AS wau,
-            COUNT(*) FILTER (WHERE last_active_at >= $3::timestamptz)::int AS mau
-           FROM codiwi_users`,
+            COUNT(*) FILTER (WHERE GREATEST(last_active_at, last_seen) >= $1::timestamptz)::int AS dau,
+            COUNT(*) FILTER (WHERE GREATEST(last_active_at, last_seen) >= $2::timestamptz)::int AS wau,
+            COUNT(*) FILTER (WHERE GREATEST(last_active_at, last_seen) >= $3::timestamptz)::int AS mau
+           FROM codiwi_users LEFT JOIN workspace_activity USING (user_id)`,
           [dayAgo, weekAgo, monthAgo]
         ),
         this.pool.query(`SELECT platform, COUNT(*)::int AS count FROM codiwi_downloads GROUP BY platform`),
         this.pool.query(`SELECT COUNT(*)::int AS active_invites FROM codiwi_invites WHERE status = 'active' AND expires_at > NOW()`),
         this.pool.query(`SELECT COUNT(*)::int AS count FROM codiwi_analytics_events WHERE created_at >= $1::timestamptz`, [dayAgo]),
         this.pool.query(`SELECT event_name, COUNT(*)::int AS count FROM codiwi_analytics_events WHERE created_at >= $1::timestamptz GROUP BY event_name`, [weekAgo]),
-        this.pool.query(`SELECT user_id, github_username, display_name, os, last_active_at FROM codiwi_users ORDER BY last_active_at DESC LIMIT 20`),
+        includeRecentUsers ? this.pool.query(`SELECT user_id, github_username, display_name, os, last_active_at FROM codiwi_users ORDER BY last_active_at DESC LIMIT 20`)
+          : Promise.resolve({ rows: [] }),
       ]);
 
       const downloadsByPlatform: Record<string, number> = {};
@@ -639,7 +785,7 @@ export class CodiwiDatabase {
       (i) => i.status === 'active' && new Date(i.expiresAt).getTime() > now
     ).length;
 
-    const recentUsers = allUsers
+    const recentUsers = (includeRecentUsers ? allUsers : [])
       .slice()
       .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
       .slice(0, 20)

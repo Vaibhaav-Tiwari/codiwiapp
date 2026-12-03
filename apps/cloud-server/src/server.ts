@@ -11,6 +11,7 @@ import { FileLeaseService } from './services/file-lease.service.js';
 import { ActivityService } from './services/activity.service.js';
 import { ProjectContextEngine } from '@codesync/project-context';
 import { AccessRequestRecord, CodiwiDatabase, WorkspacePolicyRecord, createDatabaseFromEnv } from '@codesync/database';
+import { dashboardDay, registerAnalyticsDashboard } from './analytics/dashboard.js';
 
 export interface CloudServerServices {
   connectionService: ConnectionService;
@@ -68,6 +69,51 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
   function suppliedKeyHash(authorization?: string): string | null {
     return keyHash(authorization?.match(/^Bearer (.+)$/i)?.[1]);
   }
+
+  function onlineUsers(): Set<string> {
+    return connectionService.connectedUserIds(session => {
+      const policy = session.workspaceId && policyCache.get(session.workspaceId);
+      const device = keyHash(session.accessKey);
+      if (!policy || !policy.ownerKeyHash || !device || !session.developerId) return false;
+      return (policy.ownerId === session.developerId && policy.ownerKeyHash === device)
+        || approvedUsersCache.get(policy.workspaceId)?.get(session.developerId)?.keyHash === device;
+    });
+  }
+  registerAnalyticsDashboard(app, database, () => onlineUsers().size);
+
+  let activityClock: ReturnType<typeof setInterval> | undefined;
+  let activityDay = '';
+  let recordingActivity = false;
+  const recordedUsers = new Set<string>();
+  async function recordOnlineActivity(): Promise<void> {
+    if (recordingActivity) return;
+    const today = dashboardDay();
+    if (activityDay !== today) {
+      activityDay = today;
+      recordedUsers.clear();
+    }
+    const users = [...onlineUsers()].filter(user => !recordedUsers.has(user));
+    if (!users.length) return;
+    recordingActivity = true;
+    try {
+      await database.recordDailyWorkspaceActivity(today, users);
+      for (const user of users) recordedUsers.add(user);
+    } catch {
+      // Retry new activity on the next tick without delaying file sync.
+    } finally {
+      recordingActivity = false;
+    }
+  }
+  app.addHook('onReady', async () => {
+    activityClock = setInterval(() => {
+      connectionService.checkConnections();
+      void recordOnlineActivity();
+    }, 30000);
+    activityClock.unref();
+  });
+  app.addHook('onClose', async () => {
+    if (activityClock) clearInterval(activityClock);
+  });
 
   function canManage(policy: WorkspacePolicyRecord | undefined, ownerId: unknown, authorization?: string): boolean {
     return Boolean(policy && policy.ownerId === ownerId
@@ -1047,19 +1093,6 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
     }
   });
 
-  app.get('/api/analytics/summary', async (req, reply) => {
-    const adminKey = process.env.ADMIN_API_KEY;
-    if (adminKey) {
-      const query = req.query as { key?: string };
-      const headerKey = (req.headers['x-admin-key'] as string) || query.key;
-      if (headerKey !== adminKey) {
-        return reply.code(401).send({ error: 'Unauthorized: invalid admin key' });
-      }
-    }
-    const summary = await database.getAnalyticsSummary();
-    return reply.send({ success: true, summary });
-  });
-
   app.get('/download/:platform', async (req, reply) => {
     const { platform } = req.params as { platform: string };
     const query = req.query as { format?: string; version?: string; ref?: string };
@@ -1101,7 +1134,9 @@ export function buildServer(config?: Partial<ServerConfig> & { database?: Codiwi
 
       socket.on('message', (message: Buffer | string) => {
         const rawStr = message.toString();
+        const joining = !session.workspaceId;
         eventRouter.handleIncomingMessage(session, rawStr);
+        if (joining && session.workspaceId) void recordOnlineActivity();
       });
 
       socket.on('close', () => {
