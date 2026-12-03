@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15, macos-15-intel]
+        os: [windows-latest, macos-26, macos-15-intel]
 
     steps:
       - name: Checkout Codiwi Repository
@@ -75,7 +75,7 @@ jobs:
             if [ -n "${launcher_pid:-}" ]; then kill "$launcher_pid" 2>/dev/null || true; wait "$launcher_pid" || true; fi
             if [ -n "${app_pid:-}" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; fi
             cd "$temp_dir"
-            hdiutil detach "$mount_dir"
+            retry hdiutil detach "$mount_dir"
           }
           trap cleanup EXIT
           app="$mount_dir/Codiwi.app/Contents"
