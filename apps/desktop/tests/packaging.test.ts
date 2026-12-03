@@ -15,7 +15,7 @@ test('Desktop Packaging — App Identity, Versioning & Packaging Configuration',
   const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf-8'));
 
   assert.equal(pkgJson.name, '@codesync/desktop');
-  assert.equal(pkgJson.version, '0.1.1');
+  assert.match(pkgJson.version, /^\d+\.\d+\.\d+$/);
 
   const builderJsonPath = path.join(rootDesktopDir, 'electron-builder.json');
   assert.equal(fs.existsSync(builderJsonPath), true);

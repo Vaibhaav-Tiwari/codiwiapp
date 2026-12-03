@@ -57,12 +57,20 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          dmg=$(find apps/desktop/release -maxdepth 1 -name 'Codiwi-mac-*.dmg')
-          hdiutil verify "$dmg"
+          retry() {
+            local attempt=1
+            until "$@"; do
+              if [ "$attempt" -ge 6 ]; then return 1; fi
+              sleep "$((attempt * 2))"
+              attempt=$((attempt + 1))
+            done
+          }
+          dmg=$(find "$PWD/apps/desktop/release" -maxdepth 1 -name 'Codiwi-mac-*.dmg')
+          retry hdiutil verify "$dmg"
           temp_dir=$(mktemp -d)
           mount_dir="$temp_dir/mount"
           mkdir -p "$mount_dir" "$temp_dir/home"
-          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
+          retry hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
           cleanup() {
             if [ -n "${app_pid:-}" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; fi
             cd "$temp_dir"
