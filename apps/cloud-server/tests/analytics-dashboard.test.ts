@@ -142,3 +142,44 @@ test('desktop launch report deduplicates across minutes and groups daily opens a
     await app.close();
   }
 });
+
+test('analytics history retains aged launches, legacy reports and exportable breakdowns', async context => {
+  const previous = process.env.ADMIN_API_KEY;
+  process.env.ADMIN_API_KEY = 'history-test-key';
+  const { app, services: { database } } = buildServer({ port: 0, host: '127.0.0.1' });
+  context.after(async () => {
+    await app.close();
+    if (previous === undefined) delete process.env.ADMIN_API_KEY;
+    else process.env.ADMIN_API_KEY = previous;
+  });
+  const now = Date.now();
+  const day = 86400000;
+  const installationId = randomUUID();
+  const launch = (age: number) => ({
+    id: randomUUID(), openedAt: new Date(now - age * day).toISOString(), installationId,
+    platform: 'darwin' as const, version: '0.1.13', country: 'IN',
+  });
+  const old = launch(400);
+  const oldest = launch(800);
+  await database.recordDesktopLaunches([launch(0), old, { ...old, id: randomUUID() }, old, oldest], now);
+  await database.recordDesktopLaunches([], now + 2 * day);
+  await database.upsertUser({ userId: 'history-fixture-account' });
+  await database.trackEvent({ eventName: 'app_launch', userId: 'history-fixture-account', appVersion: '0.1.1' });
+  const url = '/api/analytics/history';
+  const headers = { 'x-admin-key': 'history-test-key' };
+  assert.equal((await app.inject({ url })).statusCode, 401);
+  assert.equal((await app.inject({ url: url + '.csv' })).statusCode, 401);
+  assert.equal((await app.inject({ url: url + '?period=unknown', headers })).statusCode, 400);
+  const history = async (period: string) => (await app.inject({ url: url + '?period=' + period, headers })).json().history;
+  assert.equal((await history('12m')).totals.opens, 1);
+  assert.equal((await history('24m')).totals.opens, 3);
+  const all = await history('all');
+  assert.deepEqual(all.totals, { opens: 4, installationDays: 3, signedInReports: 1, newAccounts: 1 });
+  assert.equal((await database.getDesktopLaunchReport(30, Date.parse(old.openedAt) + 1)).opens, 0);
+  const exported = await app.inject({ url: url + '.csv?period=all', headers });
+  assert.equal(exported.statusCode, 200);
+  assert.match(String(exported.headers['content-disposition']), /codiwi-analytics-all-.*\.csv/);
+  assert.match(exported.body, /"country","IN",2,1/);
+  assert.ok(!exported.body.includes(installationId));
+  assert.ok(!exported.body.includes('history-fixture-account'));
+});

@@ -1,17 +1,60 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { desktopLaunchRanges, type CodiwiDatabase, type DesktopLaunch, type DesktopLaunchRange } from '@codesync/database';
+import { desktopAnalyticsTimeZone, desktopLaunchRanges, type CodiwiDatabase, type DesktopLaunch, type DesktopLaunchRange } from '@codesync/database';
 import { createCountryLookup } from './country.js';
 import { renderDashboard } from './dashboard-page.js';
 
 const sessionCookie = '__Host-codiwi-analytics';
 const sessionSeconds = 30 * 24 * 60 * 60;
-const timeZone = 'Asia/Kolkata';
+const timeZone = desktopAnalyticsTimeZone;
 const dayOffsetMinutes = 330;
 const dateFormatter = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const versionFormat = /^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$/;
+const historyPeriods = ['12m', '24m', 'all'] as const;
+type HistoryPeriod = typeof historyPeriods[number];
+type HistoryDay = Awaited<ReturnType<CodiwiDatabase['getAnalyticsHistory']>>[number];
+
+function historyBounds(period: HistoryPeriod) {
+  const through = dashboardDay();
+  const month = new Date(through.slice(0, 7) + '-01T00:00:00Z');
+  month.setUTCMonth(month.getUTCMonth() - (period === '12m' ? 11 : 23));
+  return { from: period === 'all' ? null : month.toISOString().slice(0, 10), through };
+}
+
+function monthlyHistory(daily: HistoryDay[], from: string | null, through: string) {
+  const totals = { opens: 0, installationDays: 0, signedInReports: 0, newAccounts: 0 };
+  const first = from ?? daily[0]?.date ?? through;
+  const monthIndex = (date: string) => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7)) - 1;
+  const yearly = monthIndex(through) - monthIndex(first) >= 36;
+  const cursor = new Date(first.slice(0, yearly ? 4 : 7) + (yearly ? '-01-01' : '-01') + 'T00:00:00Z');
+  const buckets = new Map<string, typeof totals & { period: string }>();
+  while (cursor.toISOString().slice(0, 10) <= through) {
+    const period = cursor.toISOString().slice(0, yearly ? 4 : 7);
+    buckets.set(period, { period, ...totals });
+    cursor.setUTCMonth(cursor.getUTCMonth() + (yearly ? 12 : 1));
+  }
+  for (const day of daily) {
+    const row = buckets.get(day.date.slice(0, yearly ? 4 : 7));
+    if (!row) continue;
+    row.opens += day.opens;
+    row.installationDays += day.installations;
+    row.signedInReports += day.signedInReports;
+    row.newAccounts += day.newAccounts;
+    totals.opens += day.opens;
+    totals.installationDays += day.installations;
+    totals.signedInReports += day.signedInReports;
+    totals.newAccounts += day.newAccounts;
+  }
+  return { from: first, through, yearly, totals, buckets: [...buckets.values()] };
+}
+
+function csvCell(value: string | number) {
+  if (typeof value === 'number') return String(value);
+  const safe = /^[=+\-@\t\r]/.test(value) ? "'" + value : value;
+  return '"' + safe.replaceAll('"', '""') + '"';
+}
 
 export function dashboardDay(): string {
   return dateFormatter.format(new Date());
@@ -51,6 +94,33 @@ export function registerAnalyticsDashboard(app: FastifyInstance, database: Codiw
     if (!token || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return null;
     const tokenHash = hash(token);
     return await database.getAnalyticsSessionExpiry(tokenHash) ? tokenHash : null;
+  }
+
+  async function canRead(req: FastifyRequest) {
+    const header = req.headers['x-admin-key'];
+    const key = process.env.ADMIN_API_KEY;
+    return Boolean(key && typeof header === 'string' && matchesHash(hash(header), hash(key))) || Boolean(await sessionHash(req));
+  }
+
+  async function historyRequest(req: FastifyRequest, reply: FastifyReply, csv = false) {
+    privateResponse(reply);
+    if (!await canRead(req)) return reply.code(401).send({ error: 'Sign in to view analytics.' });
+    const requested = (req.query as { period?: unknown }).period ?? 'all';
+    const period = historyPeriods.find(value => value === requested);
+    if (!period) return reply.code(400).send({ error: 'Unknown history time range.' });
+    const { from, through } = historyBounds(period);
+    const [daily, breakdown] = await Promise.all([
+      database.getAnalyticsHistory(from, through),
+      csv ? database.getLaunchBreakdownHistory(from, through) : Promise.resolve([]),
+    ]);
+    if (!csv) return reply.send({ success: true, history: monthlyHistory(daily, from, through) });
+    const rows: (string | number)[][] = [['date_ist', 'dimension', 'segment', 'app_opens', 'unique_installations_that_day', 'signed_in_reports', 'new_accounts']];
+    for (const day of daily) rows.push([day.date, 'all', '', day.opens, day.installations, day.signedInReports, day.newAccounts]);
+    for (const counts of breakdown) {
+      if (counts.dimension !== 'all') rows.push([counts.date, counts.dimension, counts.segment || 'Unknown', counts.opens, counts.installations, '', '']);
+    }
+    return reply.header('Content-Disposition', `attachment; filename="codiwi-analytics-${period}-${through}.csv"`)
+      .type('text/csv; charset=utf-8').send(rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n');
   }
 
   async function loadTotals(day: string) {
@@ -136,12 +206,12 @@ export function registerAnalyticsDashboard(app: FastifyInstance, database: Codiw
     return reply.send({ success: true });
   });
 
+  app.get('/api/analytics/history', (req, reply) => historyRequest(req, reply));
+  app.get('/api/analytics/history.csv', (req, reply) => historyRequest(req, reply, true));
+
   app.get('/api/analytics/summary', async (req, reply) => {
     privateResponse(reply);
-    const header = req.headers['x-admin-key'];
-    const configuredKey = process.env.ADMIN_API_KEY;
-    const apiAccess = configuredKey && typeof header === 'string' && matchesHash(hash(header), hash(configuredKey));
-    if (!apiAccess && !await sessionHash(req)) return reply.code(401).send({ error: 'Sign in to view analytics.' });
+    if (!await canRead(req)) return reply.code(401).send({ error: 'Sign in to view analytics.' });
     const rawRange = (req.query as { range?: unknown }).range;
     const range = desktopLaunchRanges.find(minutes => String(minutes) === rawRange);
     if (rawRange !== undefined && range === undefined) return reply.code(400).send({ error: 'Unknown analytics time range.' });

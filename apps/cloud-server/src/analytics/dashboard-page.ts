@@ -33,6 +33,12 @@ export function renderDashboard(nonce: string): string {
   .metric strong { display:block; margin:2px 0; font-size:clamp(23px,3vw,34px); letter-spacing:-.04em; font-variant-numeric:tabular-nums; }
   .split { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:14px; }
   .lower { display:grid; grid-template-columns:1.35fr 1fr; gap:12px; margin-top:14px; align-items:start; }
+  .history { margin-top:14px; }
+  .history .metrics { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .history-chart { max-height:144px; margin-top:12px; }
+  .history-labels { margin-left:0; }
+  .history-download { display:inline-block; font-weight:650; }
+  .history-note { margin-top:10px; }
   .periods,.toggle { display:flex; flex-wrap:wrap; gap:3px; padding:3px; border:1px solid #e1e9e9; border-radius:8px; background:#f4f7f7; }
   .toggle { width:fit-content; }
   button,input { font:inherit; }
@@ -75,6 +81,7 @@ export function renderDashboard(nonce: string): string {
   @media (max-width:850px) { .split { grid-template-columns:1fr 1fr; } .lower { grid-template-columns:1fr; } }
   @media (max-width:590px) {
     .metrics { grid-template-columns:1fr 1fr; } .split { grid-template-columns:1fr; }
+    .history .metrics { grid-template-columns:1fr; }
     .chart,.axis { height:165px; } main { padding-top:20px; }
     .periods button { padding-inline:7px; } .labels span:nth-child(2) { display:none; }
   }
@@ -148,6 +155,35 @@ export function renderDashboard(nonce: string): string {
       </section>
       <section class="panel"><h2>Account and download totals</h2><table class="ranking"><tbody id="account-totals"></tbody></table></section>
     </div>
+    <section class="panel history" aria-labelledby="history-title">
+      <div class="section-head">
+        <div><h2 id="history-title">Analytics history</h2><p class="fine" id="history-dates">Daily totals are retained in India time</p></div>
+        <div class="periods" role="group" aria-label="History date range">
+          <button data-history-period="12m" aria-pressed="true">12 months</button>
+          <button data-history-period="24m" aria-pressed="false">24 months</button>
+          <button data-history-period="all" aria-pressed="false">All time</button>
+        </div>
+      </div>
+      <p class="fine history-note" id="history-status" aria-live="polite"></p>
+      <div id="history-data" hidden>
+        <div class="metrics">
+          <div class="metric"><span>Recorded desktop opens</span><strong id="history-opens"></strong><span>From Codiwi 0.1.13 onward</span></div>
+          <div class="metric"><span>Signed-in reports</span><strong id="history-signed-in"></strong><span>Includes records from earlier releases</span></div>
+          <div class="metric"><span>New accounts</span><strong id="history-accounts"></strong><span>Accounts first recorded in this range</span></div>
+        </div>
+        <div class="toggle" role="group" aria-label="Historical chart metric">
+          <button data-history-metric="opens" aria-pressed="true">Desktop opens</button>
+          <button data-history-metric="signedInReports" aria-pressed="false">Signed-in reports</button>
+        </div>
+        <svg id="history-chart" class="chart history-chart" viewBox="0 0 1000 144" preserveAspectRatio="none" role="img" aria-label="Historical analytics chart"></svg>
+        <div class="labels history-labels"><span id="history-start"></span><span id="history-end"></span></div>
+        <details><summary>View exact historical totals</summary><div class="table-wrap"><table>
+          <thead><tr><th scope="col">Period</th><th scope="col">Opens</th><th scope="col">Installation-days</th><th scope="col">Signed-in reports</th><th scope="col">New accounts</th></tr></thead><tbody id="history-table"></tbody>
+        </table></div></details>
+        <p class="foot history-note">Signed-in reports can include starts and sign-ins. Installation-days count each device once per day. Minute-level launch data is kept for about 30 days.</p>
+        <a class="history-download" id="history-export" href="/api/analytics/history.csv?period=12m" download>Download daily CSV</a>
+      </div>
+    </section>
   </div>
 </main>
 <script nonce="${nonce}">
@@ -160,9 +196,11 @@ export function renderDashboard(nonce: string): string {
   const dateLabel = new Intl.DateTimeFormat('en-IN', { timeZone, day:'numeric', month:'short' });
   const fullLabel = new Intl.DateTimeFormat('en-IN', { timeZone, day:'numeric', month:'short', hour:'2-digit', minute:'2-digit' });
   const rangeNames = {30:'Last 30 minutes',60:'Last hour',360:'Last 6 hours',1440:'Last 24 hours',10080:'Last 7 days',43200:'Last 30 days'};
+  const monthLabel = new Intl.DateTimeFormat('en-IN', {year:'numeric',month:'short',timeZone:'UTC'});
   const platformNames = {win32:'Windows',darwin:'macOS',linux:'Linux'};
   const requestHeaders = {'Content-Type':'application/json','X-Codiwi-Dashboard':'1'};
   let range = 30, metric = 'opens', request, snapshot;
+  let historyPeriod = '12m', historyMetric = 'opens', historyRequest, historySnapshot, historyStarted = false;
   function text(id, value) { find(id).textContent = value; }
   function cells(values) {
     const row = document.createElement('tr');
@@ -236,6 +274,60 @@ export function renderDashboard(nonce: string): string {
       return cells(data);
     }) : [cells(showShare ? ['No launches yet','—','—','—'] : ['No launches yet','—','—'])]));
   }
+  function periodLabel(period) {
+    return period.length === 4 ? period : monthLabel.format(new Date(period + '-01T00:00:00Z'));
+  }
+  function showHistoryChart(history) {
+    const rows = history.buckets;
+    const width = 1000 / rows.length;
+    const peak = Math.max(1, ...rows.map(row => row[historyMetric]));
+    const metricLabel = historyMetric === 'opens' ? 'desktop opens' : 'signed-in reports';
+    const chart = find('history-chart');
+    chart.setAttribute('aria-label', 'Historical ' + metricLabel + ' by ' + (history.yearly ? 'year' : 'month'));
+    const lines = [1,72,143].map(y => svg('line',{x1:0,y1:y,x2:1000,y2:y,class:'grid'}));
+    chart.replaceChildren(...lines,...rows.map((row, i) => {
+      const height = row[historyMetric] / peak * 141;
+      const bar = svg('rect',{x:(i+.18)*width,y:143-height,width:width*.64,height,rx:2,class:'bar'});
+      const title = svg('title',{});
+      title.textContent = periodLabel(row.period) + ' · ' + counts.format(row[historyMetric]) + ' ' + metricLabel;
+      bar.append(title);
+      return bar;
+    }));
+    text('history-start', periodLabel(rows[0].period));
+    text('history-end', periodLabel(rows.at(-1).period));
+  }
+  async function refreshHistory() {
+    historyRequest?.abort();
+    const active = new AbortController();
+    historyRequest = active;
+    historyStarted = true;
+    text('history-status','Loading history…');
+    try {
+      const response = await fetch('/api/analytics/history?period=' + historyPeriod, {
+        cache:'no-store', signal:AbortSignal.any([active.signal,AbortSignal.timeout(12000)])
+      });
+      if (active.signal.aborted) return;
+      if (response.status === 401) { showLogin(); return; }
+      if (!response.ok) throw new Error();
+      const { history } = await response.json();
+      if (active.signal.aborted) return;
+      historySnapshot = history;
+      find('history-data').hidden = false;
+      text('history-status','');
+      text('history-dates',history.from + ' to ' + history.through + ' · India time');
+      text('history-opens',counts.format(history.totals.opens));
+      text('history-signed-in',counts.format(history.totals.signedInReports));
+      text('history-accounts',counts.format(history.totals.newAccounts));
+      showHistoryChart(history);
+      find('history-table').replaceChildren(...history.buckets.slice().reverse().map(row => cells([
+        periodLabel(row.period), counts.format(row.opens), counts.format(row.installationDays),
+        counts.format(row.signedInReports), counts.format(row.newAccounts),
+      ])));
+      find('history-export').href = '/api/analytics/history.csv?period=' + historyPeriod;
+    } catch {
+      if (!active.signal.aborted) text('history-status','History could not load. Select a date range to retry.');
+    } finally { if (historyRequest === active) historyRequest = undefined; }
+  }
   function render(summary) {
     snapshot = summary.launchReport;
     find('login').hidden = true;
@@ -262,9 +354,14 @@ export function renderDashboard(nonce: string): string {
       cells(['Active accounts in the last 7 days', counts.format(summary.wau)]),
       cells(['Relay download requests', counts.format(summary.totalDownloads)])
     );
+    if (!historyStarted) void refreshHistory();
   }
   function showLogin() {
     request?.abort();
+    historyRequest?.abort();
+    historyStarted = false;
+    historySnapshot = undefined;
+    find('history-data').hidden = true;
     snapshot = undefined;
     find('login').hidden = false;
     find('dashboard').hidden = true;
@@ -303,6 +400,17 @@ export function renderDashboard(nonce: string): string {
     metric = button.dataset.metric;
     document.querySelectorAll('[data-metric]').forEach(choice => choice.setAttribute('aria-pressed', String(choice === button)));
     if (snapshot) showChart(snapshot);
+  }));
+  document.querySelectorAll('[data-history-period]').forEach(button => button.addEventListener('click', () => {
+    historyPeriod = button.dataset.historyPeriod;
+    document.querySelectorAll('[data-history-period]').forEach(choice => choice.setAttribute('aria-pressed',String(choice === button)));
+    find('history-data').hidden = true;
+    void refreshHistory();
+  }));
+  document.querySelectorAll('[data-history-metric]').forEach(button => button.addEventListener('click', () => {
+    historyMetric = button.dataset.historyMetric;
+    document.querySelectorAll('[data-history-metric]').forEach(choice => choice.setAttribute('aria-pressed',String(choice === button)));
+    if (historySnapshot) showHistoryChart(historySnapshot);
   }));
   find('refresh').addEventListener('click', () => void refresh(true));
   find('login-form').addEventListener('submit', async event => {

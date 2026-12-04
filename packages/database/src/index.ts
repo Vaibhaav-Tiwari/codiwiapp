@@ -145,6 +145,42 @@ export const desktopLaunchRanges = [30, 60, 360, 1440, 10080, 43200] as const;
 export type DesktopLaunchRange = typeof desktopLaunchRanges[number];
 type LaunchCount = { opens: number; installations: number };
 type LaunchBreakdown = LaunchCount & { key: string | null };
+export const desktopAnalyticsTimeZone = 'Asia/Kolkata';
+const dayMs = 86400000;
+const analyticsOffsetMs = 330 * 60000;
+const analyticsDate = (time: number) => new Date(time + analyticsOffsetMs).toISOString().slice(0, 10);
+type LaunchDimension = 'all' | 'country' | 'platform' | 'version';
+type ArchivedLaunchDay = LaunchCount & { date: string; dimension: LaunchDimension; segment: string };
+type AnalyticsDay = LaunchCount & { date: string; signedInReports: number; newAccounts: number };
+
+const launchDayGroups = `
+  SELECT day, CASE WHEN GROUPING(country) = 0 THEN 'country'
+    WHEN GROUPING(platform) = 0 THEN 'platform' WHEN GROUPING(app_version) = 0 THEN 'version' ELSE 'all' END AS dimension,
+    COALESCE(country::text, platform, app_version, '') AS segment,
+    count(*)::int AS opens, count(DISTINCT installation_id)::int AS installations
+  FROM launches GROUP BY day, GROUPING SETS ((), (country), (platform), (app_version))
+`;
+
+function launchDayKey(row: Pick<ArchivedLaunchDay, 'date' | 'dimension' | 'segment'>) {
+  return [row.date, row.dimension, row.segment].join('|');
+}
+
+function groupLocalLaunchDays(launches: Iterable<DesktopLaunch>): ArchivedLaunchDay[] {
+  const groups = new Map<string, Omit<ArchivedLaunchDay, 'installations'> & { ids: Set<string> }>();
+  for (const launch of launches) {
+    const date = analyticsDate(Date.parse(launch.openedAt));
+    const segments = [['all', ''], ['country', launch.country ?? ''], ['platform', launch.platform], ['version', launch.version]] as const;
+    for (const [dimension, segment] of segments) {
+      const identity = { date, dimension, segment };
+      const key = launchDayKey(identity);
+      const group = groups.get(key) ?? { ...identity, opens: 0, ids: new Set<string>() };
+      group.opens++;
+      group.ids.add(launch.installationId);
+      groups.set(key, group);
+    }
+  }
+  return [...groups.values()].map(({ ids, ...group }) => ({ ...group, installations: ids.size }));
+}
 
 interface LocalDbSnapshot {
   users: UserRecord[];
@@ -154,6 +190,7 @@ interface LocalDbSnapshot {
   events: AnalyticsEventRecord[];
   downloads: DownloadRecord[];
   desktopLaunches?: DesktopLaunch[];
+  desktopLaunchArchive?: ArchivedLaunchDay[];
 }
 
 export interface CodiwiDatabaseOptions {
@@ -191,6 +228,7 @@ export class CodiwiDatabase {
   private downloads: DownloadRecord[] = [];
   private readonly analyticsSessions = new Map<string, number>();
   private readonly desktopLaunches = new Map<string, DesktopLaunch>();
+  private readonly desktopLaunchArchive = new Map<string, ArchivedLaunchDay>();
   private launchPruneDay = '';
   private readonly dailyWorkspaceActivity = new Map<string, Set<string>>();
   private dailyActivityPrunedFor = '';
@@ -292,6 +330,11 @@ export class CodiwiDatabase {
         );
         ALTER TABLE codiwi_desktop_launches ADD COLUMN IF NOT EXISTS country CHAR(2);
         CREATE INDEX IF NOT EXISTS idx_codiwi_desktop_launches_opened ON codiwi_desktop_launches(opened_at);
+        CREATE TABLE IF NOT EXISTS codiwi_desktop_launch_archive (
+          day DATE NOT NULL, dimension TEXT NOT NULL, segment TEXT NOT NULL,
+          opens INTEGER NOT NULL, installations INTEGER NOT NULL,
+          PRIMARY KEY (day, dimension, segment)
+        );
 
         CREATE TABLE IF NOT EXISTS codiwi_analytics_credentials (
           name TEXT PRIMARY KEY,
@@ -661,10 +704,10 @@ export class CodiwiDatabase {
     else this.analyticsSessions.delete(tokenHash);
   }
 
-  public async recordDesktopLaunches(launches: DesktopLaunch[]): Promise<void> {
+  public async recordDesktopLaunches(launches: DesktopLaunch[], now = Date.now()): Promise<void> {
     await this.init();
-    const day = new Date().toISOString().slice(0, 10);
-    const cutoff = Date.now() - 30 * 86400000;
+    const day = analyticsDate(now);
+    const cutoff = Math.floor((now + analyticsOffsetMs) / dayMs) * dayMs - analyticsOffsetMs - 30 * dayMs;
     if (this.pool) {
       await this.pool.query(`INSERT INTO codiwi_desktop_launches (id, installation_id, opened_at, platform, app_version, country)
         SELECT id, "installationId", "openedAt", platform, version, country
@@ -672,14 +715,34 @@ export class CodiwiDatabase {
           "openedAt" timestamptz, platform text, version text, country char(2))
         ON CONFLICT (id) DO NOTHING`, [JSON.stringify(launches)]);
       if (this.launchPruneDay !== day) {
-        await this.pool.query('DELETE FROM codiwi_desktop_launches WHERE opened_at < $1', [new Date(cutoff)]);
+        // Deleting and archiving in the same statement keeps both copies consistent if a request fails.
+        await this.pool.query(`
+          WITH launches AS (
+            DELETE FROM codiwi_desktop_launches WHERE opened_at < $1
+            RETURNING (opened_at AT TIME ZONE $2)::date AS day, installation_id, country, platform, app_version
+          )
+          INSERT INTO codiwi_desktop_launch_archive (day, dimension, segment, opens, installations)
+          ${launchDayGroups}
+          ON CONFLICT (day, dimension, segment) DO UPDATE
+          SET opens = codiwi_desktop_launch_archive.opens + EXCLUDED.opens,
+              installations = codiwi_desktop_launch_archive.installations + EXCLUDED.installations
+        `, [new Date(cutoff), desktopAnalyticsTimeZone]);
         this.launchPruneDay = day;
       }
       return;
     }
     for (const launch of launches) if (!this.desktopLaunches.has(launch.id)) this.desktopLaunches.set(launch.id, launch);
     if (this.launchPruneDay !== day) {
-      for (const [id, launch] of this.desktopLaunches) if (Date.parse(launch.openedAt) < cutoff) this.desktopLaunches.delete(id);
+      const aged = [...this.desktopLaunches.values()].filter(launch => Date.parse(launch.openedAt) < cutoff);
+      for (const row of groupLocalLaunchDays(aged)) {
+        const key = launchDayKey(row);
+        const existing = this.desktopLaunchArchive.get(key);
+        if (existing) {
+          existing.opens += row.opens;
+          existing.installations += row.installations;
+        } else this.desktopLaunchArchive.set(key, row);
+      }
+      for (const launch of aged) this.desktopLaunches.delete(launch.id);
       this.launchPruneDay = day;
     }
     this.saveLocalSnapshot();
@@ -715,6 +778,91 @@ export class CodiwiDatabase {
       return { minutes, opens: recent.length, installations: new Set(recent.map(launch => launch.installationId)).size };
     });
     return { windows, hourly };
+  }
+
+  public async getAnalyticsHistory(from: string | null, through: string): Promise<AnalyticsDay[]> {
+    await this.init();
+    if (this.pool) {
+      const { rows } = await this.pool.query<AnalyticsDay>(`
+        WITH bounds AS (
+          SELECT $1::date AS first_day, $2::date AS last_day,
+            COALESCE($1::date::timestamp AT TIME ZONE $3, '-infinity'::timestamptz) AS since,
+            ($2::date + 1)::timestamp AT TIME ZONE $3 AS until
+        ), totals AS (
+          SELECT day, opens, installations, 0 AS signed_in, 0 AS new_accounts FROM codiwi_desktop_launch_archive, bounds
+            WHERE dimension = 'all' AND day >= COALESCE(first_day, '-infinity'::date) AND day <= last_day
+          UNION ALL SELECT (opened_at AT TIME ZONE $3)::date AS day, count(*)::int, count(DISTINCT installation_id)::int, 0, 0
+            FROM codiwi_desktop_launches, bounds WHERE opened_at >= since AND opened_at < until GROUP BY day
+          UNION ALL SELECT (created_at AT TIME ZONE $3)::date AS day, 0, 0, count(*)::int, 0
+            FROM codiwi_analytics_events, bounds WHERE event_name = 'app_launch' AND created_at >= since AND created_at < until
+            GROUP BY day
+          UNION ALL SELECT (created_at AT TIME ZONE $3)::date AS day, 0, 0, 0, count(*)::int
+            FROM codiwi_users, bounds WHERE created_at >= since AND created_at < until GROUP BY day
+        )
+        SELECT to_char(day, 'YYYY-MM-DD') AS date, sum(opens)::int AS opens, sum(installations)::int AS installations,
+          sum(signed_in)::int AS "signedInReports", sum(new_accounts)::int AS "newAccounts"
+          FROM totals GROUP BY day ORDER BY day
+      `, [from, through, desktopAnalyticsTimeZone]);
+      return rows;
+    }
+    const totals = new Map<string, AnalyticsDay>();
+    const dayRow = (date: string) => {
+      const existing = totals.get(date);
+      if (existing) return existing;
+      const row = { date, opens: 0, installations: 0, signedInReports: 0, newAccounts: 0 };
+      totals.set(date, row);
+      return row;
+    };
+    const inRange = (date: string) => (!from || date >= from) && date <= through;
+    for (const launch of await this.getLaunchBreakdownHistory(from, through)) {
+      if (launch.dimension === 'all') {
+        const row = dayRow(launch.date);
+        row.opens += launch.opens;
+        row.installations += launch.installations;
+      }
+    }
+    for (const event of this.events) {
+      const date = analyticsDate(Date.parse(event.createdAt));
+      if (event.eventName === 'app_launch' && inRange(date)) dayRow(date).signedInReports++;
+    }
+    for (const user of this.users.values()) {
+      const date = analyticsDate(Date.parse(user.createdAt));
+      if (inRange(date)) dayRow(date).newAccounts++;
+    }
+    return [...totals.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  public async getLaunchBreakdownHistory(from: string | null, through: string): Promise<ArchivedLaunchDay[]> {
+    await this.init();
+    if (this.pool) {
+      const { rows } = await this.pool.query<ArchivedLaunchDay>(`
+        WITH launches AS (
+          SELECT (opened_at AT TIME ZONE $3)::date AS day, installation_id, country, platform, app_version
+            FROM codiwi_desktop_launches
+            WHERE opened_at >= COALESCE($1::date::timestamp AT TIME ZONE $3, '-infinity'::timestamptz)
+              AND opened_at < (($2::date + 1)::timestamp AT TIME ZONE $3)
+        ), counts AS (
+          SELECT day, dimension, segment, opens, installations FROM codiwi_desktop_launch_archive
+            WHERE day >= COALESCE($1::date, '-infinity'::date) AND day <= $2::date
+          UNION ALL ${launchDayGroups}
+        )
+        SELECT to_char(day, 'YYYY-MM-DD') AS date, dimension, segment, sum(opens)::int AS opens,
+          sum(installations)::int AS installations FROM counts
+          GROUP BY day, dimension, segment ORDER BY day, dimension, segment
+      `, [from, through, desktopAnalyticsTimeZone]);
+      return rows;
+    }
+    const counts = new Map<string, ArchivedLaunchDay>();
+    for (const row of [...this.desktopLaunchArchive.values(), ...groupLocalLaunchDays(this.desktopLaunches.values())]) {
+      if ((from && row.date < from) || row.date > through) continue;
+      const key = launchDayKey(row);
+      const existing = counts.get(key);
+      if (existing) {
+        existing.opens += row.opens;
+        existing.installations += row.installations;
+      } else counts.set(key, { ...row });
+    }
+    return [...counts.values()].sort((a, b) => launchDayKey(a).localeCompare(launchDayKey(b)));
   }
 
   public async getDesktopLaunchReport(range: DesktopLaunchRange, now: number, dayOffsetMinutes = 0) {
@@ -1485,6 +1633,7 @@ export class CodiwiDatabase {
       for (const a of raw.accessRequests || []) this.accessRequests.set(a.id, a);
       this.events = Array.isArray(raw.events) ? raw.events : [];
       if (Array.isArray(raw.desktopLaunches)) for (const launch of raw.desktopLaunches) this.desktopLaunches.set(launch.id, launch);
+      if (Array.isArray(raw.desktopLaunchArchive)) for (const row of raw.desktopLaunchArchive) this.desktopLaunchArchive.set(launchDayKey(row), row);
       this.downloads = Array.isArray(raw.downloads) ? raw.downloads : [];
     } catch {
       // Ignore corrupt snapshot file on boot
@@ -1503,6 +1652,7 @@ export class CodiwiDatabase {
         accessRequests: Array.from(this.accessRequests.values()),
         events: this.events,
         desktopLaunches: [...this.desktopLaunches.values()],
+        desktopLaunchArchive: [...this.desktopLaunchArchive.values()],
         downloads: this.downloads,
       };
       const temporaryFile = this.storageFilePath + '.tmp';
