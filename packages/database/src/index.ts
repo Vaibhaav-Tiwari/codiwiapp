@@ -132,6 +132,14 @@ export interface DailyActivityTotal {
   newAccounts: number;
 }
 
+export interface DesktopLaunch {
+  id: string;
+  installationId: string;
+  openedAt: string;
+  platform: 'win32' | 'darwin' | 'linux';
+  version: string;
+}
+
 interface LocalDbSnapshot {
   users: UserRecord[];
   invites: CloudInviteRecord[];
@@ -139,6 +147,7 @@ interface LocalDbSnapshot {
   accessRequests?: AccessRequestRecord[];
   events: AnalyticsEventRecord[];
   downloads: DownloadRecord[];
+  desktopLaunches?: DesktopLaunch[];
 }
 
 export interface CodiwiDatabaseOptions {
@@ -175,6 +184,8 @@ export class CodiwiDatabase {
   private events: AnalyticsEventRecord[] = [];
   private downloads: DownloadRecord[] = [];
   private readonly analyticsSessions = new Map<string, number>();
+  private readonly desktopLaunches = new Map<string, DesktopLaunch>();
+  private launchPruneDay = '';
   private readonly dailyWorkspaceActivity = new Map<string, Set<string>>();
   private dailyActivityPrunedFor = '';
 
@@ -265,6 +276,15 @@ export class CodiwiDatabase {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         CREATE INDEX IF NOT EXISTS idx_codiwi_events_name_time ON codiwi_analytics_events(event_name, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS codiwi_desktop_launches (
+          id UUID PRIMARY KEY,
+          installation_id UUID NOT NULL,
+          opened_at TIMESTAMPTZ NOT NULL,
+          platform TEXT NOT NULL,
+          app_version TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_codiwi_desktop_launches_opened ON codiwi_desktop_launches(opened_at);
 
         CREATE TABLE IF NOT EXISTS codiwi_analytics_credentials (
           name TEXT PRIMARY KEY,
@@ -632,6 +652,61 @@ export class CodiwiDatabase {
     await this.init();
     if (this.pool) await this.pool.query('DELETE FROM codiwi_analytics_sessions WHERE token_hash = $1', [tokenHash]);
     else this.analyticsSessions.delete(tokenHash);
+  }
+
+  public async recordDesktopLaunches(launches: DesktopLaunch[]): Promise<void> {
+    await this.init();
+    const day = new Date().toISOString().slice(0, 10);
+    const cutoff = Date.now() - 7 * 86400000;
+    if (this.pool) {
+      await this.pool.query(`INSERT INTO codiwi_desktop_launches
+        SELECT id, "installationId", "openedAt", platform, version
+        FROM jsonb_to_recordset($1::jsonb) AS launch(id uuid, "installationId" uuid, "openedAt" timestamptz, platform text, version text)
+        ON CONFLICT (id) DO NOTHING`, [JSON.stringify(launches)]);
+      if (this.launchPruneDay !== day) {
+        await this.pool.query('DELETE FROM codiwi_desktop_launches WHERE opened_at < $1', [new Date(cutoff)]);
+        this.launchPruneDay = day;
+      }
+      return;
+    }
+    for (const launch of launches) if (!this.desktopLaunches.has(launch.id)) this.desktopLaunches.set(launch.id, launch);
+    if (this.launchPruneDay !== day) {
+      for (const [id, launch] of this.desktopLaunches) if (Date.parse(launch.openedAt) < cutoff) this.desktopLaunches.delete(id);
+      this.launchPruneDay = day;
+    }
+    this.saveLocalSnapshot();
+  }
+
+  public async getDesktopLaunchActivity(now = Date.now()) {
+    await this.init();
+    const periods = [30, 60, 360, 1440, 10080];
+    const hour = 3600000;
+    const start = now - 24 * hour;
+    const hourly = Array.from({ length: 24 }, (_, index) => ({ from: new Date(start + index * hour).toISOString(), opens: 0 }));
+    if (this.pool) {
+      const [counts, history] = await Promise.all([
+        this.pool.query(`SELECT minutes, count(l.id)::int AS opens, count(DISTINCT l.installation_id)::int AS installations
+          FROM unnest($2::int[]) AS windows(minutes)
+          LEFT JOIN codiwi_desktop_launches l ON l.opened_at > $1::timestamptz - minutes * interval '1 minute'
+            AND l.opened_at <= $1::timestamptz
+          GROUP BY minutes ORDER BY minutes`, [new Date(now), periods]),
+        this.pool.query(`SELECT LEAST(23, floor(extract(epoch FROM (opened_at - $1::timestamptz)) / 3600))::int AS bucket,
+          count(*)::int AS opens FROM codiwi_desktop_launches
+          WHERE opened_at > $1::timestamptz AND opened_at <= $2::timestamptz GROUP BY bucket`, [new Date(start), new Date(now)]),
+      ]);
+      for (const row of history.rows) hourly[row.bucket].opens = row.opens;
+      return { windows: counts.rows as { minutes: number; opens: number; installations: number }[], hourly };
+    }
+    const launches = [...this.desktopLaunches.values()].filter(launch => Date.parse(launch.openedAt) <= now);
+    for (const launch of launches) {
+      const opened = Date.parse(launch.openedAt);
+      if (opened > start) hourly[Math.min(23, Math.floor((opened - start) / hour))].opens++;
+    }
+    const windows = periods.map(minutes => {
+      const recent = launches.filter(launch => Date.parse(launch.openedAt) > now - minutes * 60000);
+      return { minutes, opens: recent.length, installations: new Set(recent.map(launch => launch.installationId)).size };
+    });
+    return { windows, hourly };
   }
 
   public async recordDailyWorkspaceActivity(date: string, users: string[]): Promise<void> {
@@ -1319,6 +1394,7 @@ export class CodiwiDatabase {
       for (const p of raw.policies || []) this.policies.set(p.workspaceId, p);
       for (const a of raw.accessRequests || []) this.accessRequests.set(a.id, a);
       this.events = Array.isArray(raw.events) ? raw.events : [];
+      if (Array.isArray(raw.desktopLaunches)) for (const launch of raw.desktopLaunches) this.desktopLaunches.set(launch.id, launch);
       this.downloads = Array.isArray(raw.downloads) ? raw.downloads : [];
     } catch {
       // Ignore corrupt snapshot file on boot
@@ -1336,6 +1412,7 @@ export class CodiwiDatabase {
         policies: Array.from(this.policies.values()),
         accessRequests: Array.from(this.accessRequests.values()),
         events: this.events,
+        desktopLaunches: [...this.desktopLaunches.values()],
         downloads: this.downloads,
       };
       const temporaryFile = this.storageFilePath + '.tmp';

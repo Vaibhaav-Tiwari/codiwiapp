@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { buildServer } from '../src/server.js';
 
@@ -63,6 +64,18 @@ test('analytics is private, deduplicates connected teammates, and records daily 
   }
   await connect();
   await connect();
+  const ingest = '/api/analytics/desktop-launches';
+  const firstInstallation = randomUUID();
+  const now = Date.now();
+  const launches = [5, 42, 120, 600, 2880].map(minutes => ({
+    id: randomUUID(), openedAt: new Date(now - minutes * 60000).toISOString(), platform: 'win32', version: '0.1.13',
+  }));
+  const firstPayload = { installationId: firstInstallation, launches: launches.slice(0, 2) };
+  const secondPayload = { installationId: randomUUID(), launches: launches.slice(2) };
+  for (const payload of [firstPayload, firstPayload, secondPayload]) {
+    assert.equal((await app.inject({ method: 'POST', url: ingest, payload })).statusCode, 204);
+  }
+  assert.equal((await app.inject({ method: 'POST', url: ingest, payload: { ...firstPayload, installationId: 'user@example.test' } })).statusCode, 400);
   const result = await app.inject({ method: 'GET', url: summaryPath, headers: { cookie } });
   assert.equal(result.statusCode, 200);
   const data = result.json().summary;
@@ -71,6 +84,10 @@ test('analytics is private, deduplicates connected teammates, and records daily 
   assert.equal(data.activeToday, 1);
   assert.equal(data.dailyActivity.length, 14);
   assert.equal(data.dailyActivity.at(-1).newAccounts, 1);
+  assert.deepEqual(data.launches.windows.map(({ opens, installations }: { opens: number; installations: number }) =>
+    [opens, installations]), [[1, 1], [2, 1], [3, 2], [4, 2], [5, 2]]);
+  assert.equal(data.launches.hourly.reduce((total: number, hour: { opens: number }) => total + hour.opens, 0), 4);
+  assert.ok(!result.body.includes(firstInstallation));
   assert.equal(data.recentUsers, undefined);
   assert.ok(!result.body.includes(userId));
   const signedOut = await app.inject({
