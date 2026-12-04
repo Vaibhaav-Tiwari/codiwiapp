@@ -138,7 +138,13 @@ export interface DesktopLaunch {
   openedAt: string;
   platform: 'win32' | 'darwin' | 'linux';
   version: string;
+  country?: string | null;
 }
+
+export const desktopLaunchRanges = [30, 60, 360, 1440, 10080, 43200] as const;
+export type DesktopLaunchRange = typeof desktopLaunchRanges[number];
+type LaunchCount = { opens: number; installations: number };
+type LaunchBreakdown = LaunchCount & { key: string | null };
 
 interface LocalDbSnapshot {
   users: UserRecord[];
@@ -284,6 +290,7 @@ export class CodiwiDatabase {
           platform TEXT NOT NULL,
           app_version TEXT NOT NULL
         );
+        ALTER TABLE codiwi_desktop_launches ADD COLUMN IF NOT EXISTS country CHAR(2);
         CREATE INDEX IF NOT EXISTS idx_codiwi_desktop_launches_opened ON codiwi_desktop_launches(opened_at);
 
         CREATE TABLE IF NOT EXISTS codiwi_analytics_credentials (
@@ -657,11 +664,12 @@ export class CodiwiDatabase {
   public async recordDesktopLaunches(launches: DesktopLaunch[]): Promise<void> {
     await this.init();
     const day = new Date().toISOString().slice(0, 10);
-    const cutoff = Date.now() - 7 * 86400000;
+    const cutoff = Date.now() - 30 * 86400000;
     if (this.pool) {
-      await this.pool.query(`INSERT INTO codiwi_desktop_launches
-        SELECT id, "installationId", "openedAt", platform, version
-        FROM jsonb_to_recordset($1::jsonb) AS launch(id uuid, "installationId" uuid, "openedAt" timestamptz, platform text, version text)
+      await this.pool.query(`INSERT INTO codiwi_desktop_launches (id, installation_id, opened_at, platform, app_version, country)
+        SELECT id, "installationId", "openedAt", platform, version, country
+        FROM jsonb_to_recordset($1::jsonb) AS launch(id uuid, "installationId" uuid,
+          "openedAt" timestamptz, platform text, version text, country char(2))
         ON CONFLICT (id) DO NOTHING`, [JSON.stringify(launches)]);
       if (this.launchPruneDay !== day) {
         await this.pool.query('DELETE FROM codiwi_desktop_launches WHERE opened_at < $1', [new Date(cutoff)]);
@@ -695,7 +703,7 @@ export class CodiwiDatabase {
           WHERE opened_at > $1::timestamptz AND opened_at <= $2::timestamptz GROUP BY bucket`, [new Date(start), new Date(now)]),
       ]);
       for (const row of history.rows) hourly[row.bucket].opens = row.opens;
-      return { windows: counts.rows as { minutes: number; opens: number; installations: number }[], hourly };
+      return { windows: counts.rows as ({ minutes: number } & LaunchCount)[], hourly };
     }
     const launches = [...this.desktopLaunches.values()].filter(launch => Date.parse(launch.openedAt) <= now);
     for (const launch of launches) {
@@ -707,6 +715,88 @@ export class CodiwiDatabase {
       return { minutes, opens: recent.length, installations: new Set(recent.map(launch => launch.installationId)).size };
     });
     return { windows, hourly };
+  }
+
+  public async getDesktopLaunchReport(range: DesktopLaunchRange, now: number, dayOffsetMinutes = 0) {
+    await this.init();
+    const start = now - range * 60000;
+    const day = 86400000;
+    const localOffset = dayOffsetMinutes * 60000;
+    const todayStart = Math.floor((now + localOffset) / day) * day - localOffset;
+    const bucketMinutes = range >= 10080 ? 1440 : range === 1440 ? 60 : range === 360 ? 10 : 1;
+    const step = bucketMinutes * 60000;
+    const offset = bucketMinutes === 1440 ? localOffset : 0;
+    const first = Math.floor((start + offset) / step) * step - offset;
+    const buckets = Array.from({ length: Math.floor((now - first) / step) + 1 }, (_, index) => ({
+      from: new Date(first + index * step).toISOString(), opens: 0, installations: 0,
+    }));
+    const breakdowns: Record<'country' | 'platform' | 'version', LaunchBreakdown[]> = { country: [], platform: [], version: [] };
+    let totals: LaunchCount = { opens: 0, installations: 0 };
+    let today: LaunchCount = { opens: 0, installations: 0 };
+    if (this.pool) {
+      const { rows } = await this.pool.query<LaunchBreakdown & { dimension: 'total' | 'today' | 'bucket' | keyof typeof breakdowns }>(`
+        WITH launches AS (
+          SELECT floor(extract(epoch FROM (opened_at - $3::timestamptz)) / $4::int)::int AS bucket,
+            installation_id, country, platform, app_version
+          FROM codiwi_desktop_launches WHERE opened_at > $1::timestamptz AND opened_at <= $2::timestamptz
+        ), counts AS (
+          SELECT CASE WHEN GROUPING(bucket) = 0 THEN 'bucket' WHEN GROUPING(country) = 0 THEN 'country'
+            WHEN GROUPING(platform) = 0 THEN 'platform' WHEN GROUPING(app_version) = 0 THEN 'version' ELSE 'total' END AS dimension,
+            COALESCE(bucket::text, country::text, platform, app_version) AS key,
+            count(*)::int AS opens, count(DISTINCT installation_id)::int AS installations
+          FROM launches GROUP BY GROUPING SETS ((), (bucket), (country), (platform), (app_version))
+        ), ranked AS (
+          SELECT *, row_number() OVER (PARTITION BY dimension ORDER BY opens DESC, key) AS rank FROM counts
+        ) SELECT dimension, key, opens, installations FROM ranked
+          WHERE dimension <> 'version' OR rank <= 12
+          UNION ALL SELECT 'today', NULL, count(*)::int, count(DISTINCT installation_id)::int
+            FROM codiwi_desktop_launches WHERE opened_at >= $5::timestamptz AND opened_at <= $2::timestamptz
+          ORDER BY opens DESC, key`, [new Date(start), new Date(now), new Date(first), step / 1000, new Date(todayStart)]);
+      for (const { dimension, key, opens, installations } of rows) {
+        const count = { opens, installations };
+        if (dimension === 'bucket') Object.assign(buckets[Number(key)], count);
+        else if (dimension === 'total') totals = count;
+        else if (dimension === 'today') today = count;
+        else if (dimension === 'country' || dimension === 'platform' || dimension === 'version') breakdowns[dimension].push({ key, ...count });
+      }
+    } else {
+      const all = new Set<string>();
+      const todayInstallations = new Set<string>();
+      const byBucket = buckets.map(() => new Set<string>());
+      const groups = { country: new Map(), platform: new Map(), version: new Map() } as Record<keyof typeof breakdowns,
+        Map<string | null, { opens: number; installations: Set<string> }>>;
+      for (const launch of this.desktopLaunches.values()) {
+        const at = Date.parse(launch.openedAt);
+        if (at > now) continue;
+        if (at >= todayStart) {
+          today.opens++;
+          todayInstallations.add(launch.installationId);
+        }
+        if (at <= start) continue;
+        totals.opens++;
+        all.add(launch.installationId);
+        const index = Math.floor((at - first) / step);
+        buckets[index].opens++;
+        byBucket[index].add(launch.installationId);
+        for (const dimension of ['country', 'platform', 'version'] as const) {
+          const key = launch[dimension] ?? null;
+          const group = groups[dimension].get(key) ?? { opens: 0, installations: new Set<string>() };
+          group.opens++;
+          group.installations.add(launch.installationId);
+          groups[dimension].set(key, group);
+        }
+      }
+      totals.installations = all.size;
+      today.installations = todayInstallations.size;
+      buckets.forEach((bucket, index) => { bucket.installations = byBucket[index].size; });
+      for (const dimension of ['country', 'platform', 'version'] as const) {
+        breakdowns[dimension] = Array.from(groups[dimension], ([key, group]) => ({
+          key, opens: group.opens, installations: group.installations.size,
+        })).sort((a, b) => b.opens - a.opens || (a.key ?? '\uffff').localeCompare(b.key ?? '\uffff'))
+          .filter((_row, index) => dimension !== 'version' || index < 12);
+      }
+    }
+    return { range, bucketMinutes, start: new Date(start).toISOString(), end: new Date(now).toISOString(), ...totals, today, buckets, breakdowns };
   }
 
   public async recordDailyWorkspaceActivity(date: string, users: string[]): Promise<void> {

@@ -24,6 +24,7 @@ test('analytics is private, deduplicates connected teammates, and records daily 
   const page = await app.inject({ method: 'GET', url: '/admin/analytics' });
   assert.equal(page.statusCode, 200);
   assert.match(page.body, /Codiwi Analytics/);
+  assert.match(page.body, /View exact time buckets/);
   assert.match(String(page.headers['content-security-policy']), /frame-ancestors 'none'/);
   assert.ok(!page.body.includes(key));
   assert.equal((await app.inject({
@@ -76,7 +77,7 @@ test('analytics is private, deduplicates connected teammates, and records daily 
     assert.equal((await app.inject({ method: 'POST', url: ingest, payload })).statusCode, 204);
   }
   assert.equal((await app.inject({ method: 'POST', url: ingest, payload: { ...firstPayload, installationId: 'user@example.test' } })).statusCode, 400);
-  const result = await app.inject({ method: 'GET', url: summaryPath, headers: { cookie } });
+  const result = await app.inject({ method: 'GET', url: summaryPath + '?range=30', headers: { cookie } });
   assert.equal(result.statusCode, 200);
   const data = result.json().summary;
   assert.equal(data.onlineNow, 1);
@@ -87,6 +88,14 @@ test('analytics is private, deduplicates connected teammates, and records daily 
   assert.deepEqual(data.launches.windows.map(({ opens, installations }: { opens: number; installations: number }) =>
     [opens, installations]), [[1, 1], [2, 1], [3, 2], [4, 2], [5, 2]]);
   assert.equal(data.launches.hourly.reduce((total: number, hour: { opens: number }) => total + hour.opens, 0), 4);
+  const report = data.launchReport;
+  assert.equal(report.bucketMinutes, 1);
+  assert.equal(report.opens, 1);
+  assert.equal(report.installations, 1);
+  assert.equal(report.buckets.filter((bucket: { opens: number }) => bucket.opens).length, 1);
+  assert.deepEqual(report.breakdowns.platform, [{ key: 'win32', opens: 1, installations: 1 }]);
+  assert.deepEqual(report.breakdowns.version, [{ key: '0.1.13', opens: 1, installations: 1 }]);
+  assert.equal((await app.inject({ method: 'GET', url: summaryPath + '?range=31', headers: { cookie } })).statusCode, 400);
   assert.ok(!result.body.includes(firstInstallation));
   assert.equal(data.recentUsers, undefined);
   assert.ok(!result.body.includes(userId));
@@ -95,4 +104,41 @@ test('analytics is private, deduplicates connected teammates, and records daily 
   });
   assert.equal(signedOut.statusCode, 200);
   assert.equal((await app.inject({ method: 'GET', url: summaryPath, headers: { cookie } })).statusCode, 401);
+});
+
+test('desktop launch report deduplicates across minutes and groups daily opens at India midnight', async () => {
+  const { services, app } = buildServer({ port: 0, host: '127.0.0.1' });
+  try {
+    const minute = 60000;
+    const day = minute * 1440;
+    const offset = minute * 330;
+    const midnight = Math.floor((Date.now() + offset) / day) * day - offset;
+    const now = midnight + 10 * minute;
+    const installationId = randomUUID();
+    const newInstallation = randomUUID();
+    const event = (at: number, installation: string, country: string | null) => ({
+      id: randomUUID(), installationId: installation, openedAt: new Date(at).toISOString(),
+      platform: 'darwin' as const, version: '0.1.13', country,
+    });
+    const before = event(midnight - 2 * minute, installationId, 'IN');
+    const after = event(midnight + 2 * minute, installationId, 'IN');
+    const other = event(midnight + 3 * minute, newInstallation, null);
+    const earlier = event(midnight - 9 * day, newInstallation, 'GB');
+    await services.database.recordDesktopLaunches([before, after, other, earlier, after]);
+    const live = await services.database.getDesktopLaunchReport(30, now, 330);
+    assert.equal(live.opens, 3);
+    assert.equal(live.installations, 2);
+    assert.deepEqual(live.breakdowns.country, [
+      { key: 'IN', opens: 2, installations: 1 }, { key: null, opens: 1, installations: 1 },
+    ]);
+    const monthly = await services.database.getDesktopLaunchReport(43200, now, 330);
+    assert.equal(monthly.opens, 4);
+    assert.equal(monthly.bucketMinutes, 1440);
+    assert.equal(monthly.buckets.at(-1)?.from, new Date(midnight).toISOString());
+    assert.equal(monthly.buckets.at(-1)?.opens, 2);
+    assert.equal(monthly.buckets.at(-2)?.opens, 1);
+    assert.deepEqual(live.today, { opens: 2, installations: 2 });
+  } finally {
+    await app.close();
+  }
 });
